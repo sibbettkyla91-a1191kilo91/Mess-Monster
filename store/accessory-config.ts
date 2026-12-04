@@ -13,6 +13,8 @@
  * sprite exports later; do not try to fake it here.
  */
 
+import type { AdultVariant } from "./types";
+
 export type AccessoryMonster = "nilly" | "luna";
 export type AccessoryStage = "baby" | "teen" | "adult";
 export type AccessorySlot = "head" | "face" | "neck";
@@ -164,6 +166,54 @@ export const ACCESSORY_ANCHORS: Record<
   nilly: NILLY_ANCHORS,
   luna: LUNA_ANCHORS,
 };
+
+// ── Adult mood indicator ───────────────────────────────────────────────────
+// The small thought bubble (sad) or unwell face (sick) that floats beside an
+// adult's head. Same picture-box fractions as the accessory anchors; x and y
+// are the indicator's centre, scale its diameter. Positions sit off to the
+// upper right, in the transparent margin beside the art, so the indicator
+// never covers a face, horns, Luna's painted hat, or any worn accessory —
+// measured against each sprite, including the sick wobble and evolution
+// pulse. Retune here (not in a component) if an adult sprite is redrawn.
+
+export interface MoodIndicatorAnchor {
+  /** Centre left/right. 1 = the picture's right edge; a little past is fine. */
+  x: number;
+  /** Centre up/down. 0 = top of the monster picture. */
+  y: number;
+  /** Diameter vs the monster picture. */
+  scale: number;
+}
+
+export const MOOD_INDICATOR_ANCHORS: Record<
+  AccessoryMonster,
+  Record<AdultVariant, MoodIndicatorAnchor>
+> = {
+  luna: {
+    base: { x: 0.98, y: 0.16, scale: 0.2 },
+    kitchen: { x: 0.86, y: 0.14, scale: 0.2 },
+    livingroom: { x: 0.96, y: 0.14, scale: 0.2 },
+    bedroom: { x: 0.96, y: 0.14, scale: 0.2 },
+    bathroom: { x: 0.96, y: 0.14, scale: 0.2 },
+  },
+  nilly: {
+    base: { x: 1.0, y: 0.2, scale: 0.2 },
+    kitchen: { x: 0.96, y: 0.14, scale: 0.2 },
+    livingroom: { x: 0.94, y: 0.14, scale: 0.2 },
+    bedroom: { x: 0.96, y: 0.16, scale: 0.2 },
+    bathroom: { x: 0.96, y: 0.14, scale: 0.2 },
+  },
+};
+
+export function getMoodIndicatorAnchor(
+  monster: AccessoryMonster,
+  variant: AdultVariant,
+): MoodIndicatorAnchor {
+  return (
+    MOOD_INDICATOR_ANCHORS[monster][variant] ??
+    MOOD_INDICATOR_ANCHORS[monster].base
+  );
+}
 
 export function resolveAccessoryStage(
   stage: string,

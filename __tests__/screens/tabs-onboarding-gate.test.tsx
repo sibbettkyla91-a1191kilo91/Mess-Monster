@@ -110,8 +110,20 @@ async function flushHydration() {
   for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
+/**
+ * The tabs open only once every save has loaded (rewards and purchases write
+ * several at once). The other saves play no part in the onboarding decision,
+ * so they land as a fresh install; each resolver is spent after its first
+ * call, so later tests leave those stores as they are.
+ */
+const OTHER_SAVES = ["mm-pet", "mm-store-owned", "mm-tasks", "mm-photos"];
+
 async function resolvePlayer(save: string | null) {
   await act(async () => {
+    for (const key of OTHER_SAVES) {
+      holder.__mmTabGateResolvers![key]?.(null);
+      delete holder.__mmTabGateResolvers![key];
+    }
     holder.__mmTabGateResolvers!["mm-player"]?.(save);
     await flushHydration();
   });

@@ -12,8 +12,13 @@ import {
 } from "react-native";
 
 import { AccessoryLayer } from "@/components/accessory-layer";
+import { MoodIndicator } from "@/components/mood-indicator";
 import { useReduceMotion } from "@/hooks/use-reduce-motion";
 import { resolveAccessoryStage } from "@/store/accessory-config";
+import {
+  getAdultMoodIndicator,
+  MOOD_INDICATOR_DESCRIPTIONS,
+} from "@/store/mood-indicator";
 import { getMonsterSprite } from "@/store/monster-sprites";
 import { AdultVariant, EvolutionStage } from "@/store/types";
 import { EquippedMap } from "@/store/use-store-store";
@@ -726,10 +731,15 @@ export function LivingMonster({
 
   // Egg stage: slightly faded to convey "not yet hatched"
   // Sick mood: also faded to convey distress
-  const wrapperOpacity = Math.min(
-    stage === "egg" ? 0.75 : 1,
-    mood === "neutral" || mood === "sick" ? 0.75 : 1,
-  );
+  // An adult's earned art is never faded: its low moods show as the mood
+  // indicator beside it instead. Younger stages keep the fade unchanged.
+  const wrapperOpacity = isAdult
+    ? 1
+    : Math.min(
+        stage === "egg" ? 0.75 : 1,
+        mood === "neutral" || mood === "sick" ? 0.75 : 1,
+      );
+  const moodIndicator = getAdultMoodIndicator(stage, mood);
 
   // Stage-based shadow intensity
   const shadowStyle = isAdult
@@ -768,6 +778,11 @@ export function LivingMonster({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityHint="Tap for the care menu. Press and hold to pet."
+      accessibilityValue={
+        moodIndicator
+          ? { text: MOOD_INDICATOR_DESCRIPTIONS[moodIndicator] }
+          : undefined
+      }
     >
       <Animated.View
         style={[
@@ -850,6 +865,18 @@ export function LivingMonster({
             )}
           </View>
         </Animated.View>
+        {/* Outside the body's transforms on purpose: the indicator holds
+            still while the monster bobs, breathes or wobbles, so it never
+            swings into the art and never adds motion of its own. */}
+        {moodIndicator ? (
+          <MoodIndicator
+            kind={moodIndicator}
+            monster={monster}
+            adultVariant={adultVariant}
+            size={size}
+            reduceMotion={reduceMotion}
+          />
+        ) : null}
         {prop ? (
           <Animated.Text
             pointerEvents="none"
