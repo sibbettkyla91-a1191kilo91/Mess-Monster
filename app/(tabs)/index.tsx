@@ -977,7 +977,8 @@ export default function HomeScreen() {
   // once per stage, so non-premium users need a way to reopen it anytime.
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const notifPermissionAsked = usePlayerStore((s) => s.notifPermissionAsked);
+  const remindersOptedIn = usePlayerStore((s) => s.remindersOptedIn);
+  const setRemindersOptedIn = usePlayerStore((s) => s.setRemindersOptedIn);
   const markNotifPermissionAsked = usePlayerStore(
     (s) => s.markNotifPermissionAsked,
   );
@@ -1770,7 +1771,8 @@ export default function HomeScreen() {
           }}
           monsterName={displayName}
           lastCaredAt={lastCaredAt}
-          notifAsked={notifPermissionAsked}
+          remindersOn={remindersOptedIn}
+          onSetRemindersOn={setRemindersOptedIn}
           onMarkNotifAsked={markNotifPermissionAsked}
           onClose={() => setShowSettings(false)}
         />

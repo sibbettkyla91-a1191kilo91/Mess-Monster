@@ -1,11 +1,24 @@
 import Constants from "expo-constants";
 import * as Haptics from "expo-haptics";
-import { useState } from "react";
-import { Linking, Pressable, ScrollView, StyleSheet, Text } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import {
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 
 import { PRIVACY_CONTACT_EMAIL, PRIVACY_SUMMARY } from "@/constants/legal";
 import { localDayString } from "@/utils/local-day";
 import {
+  beginReminderChange,
+  cancelDailyNudges,
+  getNudgePermission,
+  isLatestReminderChange,
+  NudgePermission,
   requestNudgePermission,
   rescheduleDailyNudges,
 } from "@/utils/daily-nudge";
@@ -18,40 +31,111 @@ type ThemeBits = {
   border: string;
 };
 
+/**
+ * Evening reminders are off unless the player turns them on here (audit
+ * F-02). Turning them on asks the phone for permission — the only place the
+ * app ever asks — and they are on only if the phone also says yes. Turning
+ * them off cancels Mess Monster's own reminders straight away.
+ */
 export function CareSettings({
   theme,
   monsterName,
   lastCaredAt,
-  notifAsked,
+  remindersOn,
+  onSetRemindersOn,
   onMarkNotifAsked,
   onClose,
 }: {
   theme: ThemeBits;
   monsterName: string;
   lastCaredAt: number;
-  notifAsked: boolean;
+  remindersOn: boolean;
+  onSetRemindersOn: (on: boolean) => void;
   onMarkNotifAsked: () => void;
   onClose: () => void;
 }) {
   const [pane, setPane] = useState<"menu" | "privacy">("menu");
   const [nudgeNote, setNudgeNote] = useState<string | null>(null);
+  // What the phone allows. Checked quietly when the sheet opens — never a prompt.
+  const [phone, setPhone] = useState<NudgePermission | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false); // a second tap before re-render is ignored
+  const mounted = useRef(true);
   const version = Constants.expoConfig?.version ?? "1.0.0";
 
-  const allowReminders = async () => {
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  useEffect(() => {
+    mounted.current = true;
+    void getNudgePermission().then((p) => {
+      if (mounted.current) setPhone(p);
+    });
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // The player's choice is saved even if this sheet closes while the phone
+  // is still answering; only the on-screen notes need the sheet.
+  const turnOn = async () => {
+    const change = beginReminderChange();
     const granted = await requestNudgePermission();
     onMarkNotifAsked();
-    if (granted) {
-      const caredToday =
-        localDayString(new Date(lastCaredAt)) === localDayString();
-      void rescheduleDailyNudges(monsterName, caredToday);
+    const now = await getNudgePermission();
+    if (mounted.current) setPhone(now);
+    // A later flip of the switch (e.g. off) happened meanwhile: it wins.
+    if (!isLatestReminderChange(change)) return;
+    if (!granted) {
+      // The phone said no: reminders stay off, and we don't ask again.
+      if (mounted.current) {
+        setNudgeNote(
+          now === "unavailable"
+            ? "Reminders aren’t available on this device."
+            : "That’s okay. Your phone isn’t letting Mess Monster send notifications. If you change your mind, allow them in your phone’s settings, then turn this on.",
+        );
+      }
+      return;
+    }
+    onSetRemindersOn(true);
+    const caredToday =
+      localDayString(new Date(lastCaredAt)) === localDayString();
+    await rescheduleDailyNudges(monsterName, caredToday);
+    if (mounted.current && isLatestReminderChange(change)) {
       setNudgeNote("Evening reminders are on. One quiet check-in a day.");
-    } else {
-      setNudgeNote(
-        "That’s okay. You can turn them on later in phone settings.",
-      );
     }
   };
+
+  const turnOff = async () => {
+    beginReminderChange();
+    onSetRemindersOn(false);
+    await cancelDailyNudges();
+    if (mounted.current) {
+      setNudgeNote("Evening reminders are off. Mess Monster won’t send any.");
+    }
+  };
+
+  const toggleReminders = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setBusy(true);
+    try {
+      if (remindersOn) await turnOff();
+      else await turnOn();
+    } finally {
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  // On here, but the phone has since stopped allowing notifications.
+  const phoneBlocking = remindersOn && (phone === "ask" || phone === "blocked");
+  const reminderHint = !remindersOn
+    ? "Off. One gentle hello around 6pm, only if you want it."
+    : phoneBlocking
+      ? "On here, but your phone is blocking notifications for Mess Monster, so none will arrive."
+      : "On. One gentle hello around 6pm, only on days you haven’t stopped by.";
+  const offerPhoneSettings =
+    Platform.OS !== "web" &&
+    (phoneBlocking || (!remindersOn && phone === "blocked"));
 
   return (
     <Pressable
@@ -81,23 +165,52 @@ export function CareSettings({
                 styles.row,
                 { borderColor: theme.border, opacity: pressed ? 0.75 : 1 },
               ]}
-              onPress={() => void allowReminders()}
-              accessibilityRole="button"
-              accessibilityLabel={
-                notifAsked
-                  ? "Evening reminders, tap to allow again"
-                  : "Allow evening reminders"
+              onPress={() => void toggleReminders()}
+              disabled={busy}
+              accessibilityRole="switch"
+              accessibilityLabel="Evening reminders"
+              accessibilityHint={
+                remindersOn
+                  ? "Turns evening reminders off"
+                  : "Turns evening reminders on"
               }
+              accessibilityState={{ checked: remindersOn, disabled: busy }}
             >
-              <Text style={[styles.rowTitle, { color: theme.text }]}>
-                Evening reminders
-              </Text>
+              <View style={styles.rowHeader}>
+                <Text style={[styles.rowTitle, { color: theme.text }]}>
+                  Evening reminders
+                </Text>
+                <Text
+                  style={[
+                    styles.pill,
+                    {
+                      color: remindersOn ? theme.accent : theme.muted,
+                      borderColor: remindersOn ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  {remindersOn ? "On" : "Off"}
+                </Text>
+              </View>
               <Text style={[styles.rowHint, { color: theme.muted }]}>
-                {notifAsked
-                  ? "We already asked once. Tap to try again."
-                  : "One gentle hello around 6pm, only if you want it."}
+                {reminderHint}
               </Text>
             </Pressable>
+            {offerPhoneSettings ? (
+              <Pressable
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  void Linking.openSettings();
+                }}
+                style={styles.close}
+                accessibilityRole="link"
+                accessibilityLabel="Open phone settings"
+              >
+                <Text style={[styles.linkText, { color: theme.accent }]}>
+                  Open phone settings
+                </Text>
+              </Pressable>
+            ) : null}
             {nudgeNote ? (
               <Text style={[styles.note, { color: theme.accent }]}>
                 {nudgeNote}
@@ -217,8 +330,27 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     gap: 4,
   },
+  rowHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
   rowTitle: {
     fontSize: 16,
+    fontWeight: "700",
+  },
+  pill: {
+    fontSize: 12,
+    fontWeight: "700",
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 2,
+    overflow: "hidden",
+  },
+  linkText: {
+    fontSize: 14,
     fontWeight: "700",
   },
   rowHint: {

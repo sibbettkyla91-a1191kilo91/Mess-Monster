@@ -133,6 +133,9 @@ export function sanitizePlayerPersisted(
     tapReactionCount: active.count,
     tapReactions,
     notifPermissionAsked: booleanOr(src.notifPermissionAsked, false),
+    // F-02: only an explicit, stored true counts. Saves from before this
+    // field (or with a damaged value) are off until the player opts in.
+    remindersOptedIn: booleanOr(src.remindersOptedIn, false),
     statPanelCollapsed: booleanOr(src.statPanelCollapsed, false),
     appliedRewardGrants: recordOfRecords(
       src.appliedRewardGrants,
@@ -155,11 +158,15 @@ interface PlayerStore extends PlayerProfile {
   lastTapReactionDate: string; // ISO date of last tap reaction (active monster)
   tapReactionCount: number; // taps used today (resets daily, active monster)
   tapReactions: Record<MonsterId, TapReactionSlice>;
-  notifPermissionAsked: boolean; // asked once ever, at the first reward claim
+  notifPermissionAsked: boolean; // the phone's notification prompt has been requested
+  // The player turned evening reminders on in Care settings (audit F-02).
+  // Phone permission alone never sets this. Default off.
+  remindersOptedIn: boolean;
   statPanelCollapsed: boolean; // Home stat panel shrunk to its peek handle
   appliedRewardGrants: Record<string, PlayerGrantReceipt>;
   appliedPurchases: Record<string, PlayerPurchaseReceipt>;
   markNotifPermissionAsked: () => void;
+  setRemindersOptedIn: (on: boolean) => void;
   toggleStatPanel: () => void;
   availablePoints: () => number; // derived: totalPoints - spentPoints
   earnPoints: (amount: number) => void;
@@ -215,6 +222,8 @@ export const usePlayerStore = create<PlayerStore>()(
         luna: { date: "", count: 0 },
       },
       notifPermissionAsked: false,
+      // Same pattern: an existing save lacking it reads as off (sanitize).
+      remindersOptedIn: false,
       // New key on existing installs is filled by the hydration merge (same
       // version) or the migrate defaults (older versions) — no version bump.
       statPanelCollapsed: false,
@@ -306,6 +315,8 @@ export const usePlayerStore = create<PlayerStore>()(
       },
 
       markNotifPermissionAsked: () => set({ notifPermissionAsked: true }),
+
+      setRemindersOptedIn: (on) => set({ remindersOptedIn: on === true }),
 
       toggleStatPanel: () =>
         set((s) => ({ statPanelCollapsed: !s.statPanelCollapsed })),
