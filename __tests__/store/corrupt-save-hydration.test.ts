@@ -101,14 +101,51 @@ describe("unreadable AsyncStorage values", () => {
     expect(usePetStore.getState().byMonster.luna.health).toBe(100);
   });
 
-  it("hydrates when the storage read itself rejects", async () => {
+  // Previously this asserted the store hydrated to fresh defaults after a
+  // rejected read — which then let the next write replace a real save with
+  // an empty one (audit P1-1). A failed read now leaves the save untouched,
+  // the store unhydrated (the app shows its retry screen), and a later read
+  // restores it. Fuller coverage: persistence-read-safety.test.ts.
+  it("keeps the save untouched and stays unhydrated when the storage read itself rejects", async () => {
     const { AsyncStorage, useTasksStore } = coldStart();
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { saveReadStatus } = require("@/store/persist-health");
     AsyncStorage.getItem.mockRejectedValueOnce(new Error("disk unavailable"));
     void useTasksStore.persist.rehydrate();
     await flushHydration();
 
-    expect(useTasksStore.persist.hasHydrated()).toBe(true);
-    expect(useTasksStore.getState().dailyRoll.length).toBeGreaterThan(0);
+    expect(useTasksStore.persist.hasHydrated()).toBe(false);
+    expect(saveReadStatus("mm-tasks")).toBe("failed");
+
+    // Anything that touches the store meanwhile must not reach the disk.
+    useTasksStore.getState().refreshDailyRoll();
+    await flushHydration();
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(
+      "mm-tasks",
+      expect.anything(),
+    );
+    expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+  });
+
+  it("does not start fresh when a damaged save cannot be copied aside", async () => {
+    const { AsyncStorage, usePlayerStore } = coldStart();
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { saveReadStatus } = require("@/store/persist-health");
+    const truncated = '{"state":{"totalPoints":250,"spentPo';
+    AsyncStorage.setItem.mockRejectedValueOnce(new Error("disk full"));
+
+    await resolve("mm-player", truncated);
+
+    expect(AsyncStorage.setItem).toHaveBeenCalledWith(
+      "mm-player:corrupt",
+      truncated,
+    );
+    expect(usePlayerStore.persist.hasHydrated()).toBe(false);
+    expect(saveReadStatus("mm-player")).toBe("failed");
+    expect(AsyncStorage.setItem).not.toHaveBeenCalledWith(
+      "mm-player",
+      expect.anything(),
+    );
   });
 
   it("does not surface a failed write as an unhandled rejection", async () => {

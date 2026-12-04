@@ -3,9 +3,10 @@ import React, { useMemo } from "react";
 
 import { BootScreen } from "@/components/boot-screen";
 import { HapticTab } from "@/components/haptic-tab";
+import { SaveRecoveryScreen } from "@/components/save-recovery-screen";
 import { IconSymbol } from "@/components/ui/icon-symbol";
-import { useHasHydrated } from "@/hooks/use-has-hydrated";
 import { useMonsterTheme } from "@/hooks/use-monster-theme";
+import { useSaveGate } from "@/hooks/use-save-gate";
 import { usePlayerStore } from "@/store/use-player-store";
 
 /** Cheapest item in the store. Badge hides below this. */
@@ -17,7 +18,7 @@ export default function TabLayout() {
   const hasCompletedOnboarding = usePlayerStore(
     (s) => s.hasCompletedOnboarding,
   );
-  const playerHydrated = useHasHydrated(usePlayerStore);
+  const gate = useSaveGate();
   const { tabTint, chrome, line, inkMuted } = useMonsterTheme();
 
   // PERFORMANCE: Memoize the badge value to prevent tab options recalculation on every render
@@ -33,7 +34,20 @@ export default function TabLayout() {
   // them. The monster choice is made exactly once, here, so the tabs must
   // send a player who has not finished onboarding there themselves. The
   // flag is persisted: decide only from hydrated state, never the default.
-  if (!playerHydrated) return <BootScreen />;
+  // Every save must have loaded, not just the player's: rewards and
+  // purchases write several saves at once. A save the phone would not hand
+  // over gets the retry screen — never onboarding, never a fresh house.
+  if (gate.recovery) {
+    return (
+      <SaveRecoveryScreen
+        reason={gate.recovery}
+        busy={gate.busy}
+        attempts={gate.attempts}
+        onRetry={gate.retry}
+      />
+    );
+  }
+  if (gate.status !== "ready") return <BootScreen />;
   if (!hasCompletedOnboarding) return <Redirect href="/onboarding" />;
 
   return (

@@ -15,7 +15,8 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { BootScreen } from "@/components/boot-screen";
-import { useHasHydrated } from "@/hooks/use-has-hydrated";
+import { SaveRecoveryScreen } from "@/components/save-recovery-screen";
+import { useSaveGate } from "@/hooks/use-save-gate";
 import { LUNA_PALETTE, NILLY_PALETTE } from "@/monster-theme";
 import { randomMonsterName } from "@/store/name-randomizer";
 import { usePlayerStore } from "@/store/use-player-store";
@@ -228,14 +229,27 @@ export default function OnboardingScreen() {
   const hasCompletedOnboarding = usePlayerStore(
     (s) => s.hasCompletedOnboarding,
   );
-  // Renders nothing until the player store rehydrates: choosing a monster
-  // before the merge landed would be clobbered, and the completed-onboarding
-  // redirect can't be decided from pre-hydration defaults.
-  const hydrated = useHasHydrated(usePlayerStore);
+  // Renders nothing until every save has loaded: choosing a monster before
+  // the merge landed would be clobbered, and the completed-onboarding
+  // redirect can't be decided from pre-hydration defaults. A save that could
+  // not be read must never look like a first launch, so that case gets the
+  // retry screen, not the monster picker.
+  const gate = useSaveGate();
   const [page, setPage] = useState(0);
   const scrollRef = useRef<ScrollView>(null);
 
-  if (!hydrated) return <BootScreen tone="night" />;
+  if (gate.recovery) {
+    return (
+      <SaveRecoveryScreen
+        tone="night"
+        reason={gate.recovery}
+        busy={gate.busy}
+        attempts={gate.attempts}
+        onRetry={gate.retry}
+      />
+    );
+  }
+  if (gate.status !== "ready") return <BootScreen tone="night" />;
   if (hasCompletedOnboarding) return <Redirect href="/(tabs)" />;
 
   const goTo = (i: number) => {
