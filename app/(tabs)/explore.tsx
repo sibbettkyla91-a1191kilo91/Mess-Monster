@@ -26,10 +26,6 @@ import {
 import { useHasHydrated } from "@/hooks/use-has-hydrated";
 import { useMonsterTheme } from "@/hooks/use-monster-theme";
 import {
-  requestNudgePermission,
-  rescheduleDailyNudges,
-} from "@/utils/daily-nudge";
-import {
   beforeClaim,
   buildClaimMoment,
   ClaimMoment,
@@ -58,10 +54,6 @@ export default function TasksScreen() {
   const dailyRoll = useTasksStore((s) => s.dailyRoll);
   const refreshDailyRoll = useTasksStore((s) => s.refreshDailyRoll);
   const monsterName = usePlayerStore((s) => s.monsterName);
-  const notifPermissionAsked = usePlayerStore((s) => s.notifPermissionAsked);
-  const markNotifPermissionAsked = usePlayerStore(
-    (s) => s.markNotifPermissionAsked,
-  );
   const addPhoto = usePhotoStore((s) => s.addPhoto);
   // The task flow writes to all five persisted stores; a write landing before
   // AsyncStorage rehydration completes gets clobbered when the hydration
@@ -310,24 +302,10 @@ export default function TasksScreen() {
         showCelebration(moment);
       }
 
-      // First reward claim is the moment we ask about gentle reminders —
-      // the loop just paid off, so the request has context. Asked once ever.
-      if (!notifPermissionAsked) {
-        markNotifPermissionAsked();
-        void requestNudgePermission().then((granted) => {
-          if (granted) void rescheduleDailyNudges(monsterName, true);
-        });
-      }
+      // Reminders are never requested here: the player turns them on in Care
+      // settings, and only there (audit F-02).
     },
-    [
-      hydrated,
-      claimTaskReward,
-      settleAndDescribe,
-      showCelebration,
-      notifPermissionAsked,
-      markNotifPermissionAsked,
-      monsterName,
-    ],
+    [hydrated, claimTaskReward, settleAndDescribe, showCelebration],
   );
 
   // Claiming a reward carried over from an earlier day. Awards points and
@@ -350,23 +328,8 @@ export default function TasksScreen() {
       } else {
         showCelebration(moment);
       }
-
-      if (!notifPermissionAsked) {
-        markNotifPermissionAsked();
-        void requestNudgePermission().then((granted) => {
-          if (granted) void rescheduleDailyNudges(monsterName, true);
-        });
-      }
     },
-    [
-      hydrated,
-      claimPendingReward,
-      settleAndDescribe,
-      showCelebration,
-      notifPermissionAsked,
-      markNotifPermissionAsked,
-      monsterName,
-    ],
+    [hydrated, claimPendingReward, settleAndDescribe, showCelebration],
   );
 
   const completedCount = Object.values(taskProgress).filter(
