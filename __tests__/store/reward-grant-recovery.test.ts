@@ -155,7 +155,7 @@ describe("reservation durability", () => {
 });
 
 describe("successful recovery", () => {
-  it("applies points, tracking, history, activity, milestones, care, then clears", () => {
+  it("applies points, tracking, history, activity, milestones, care, then clears", async () => {
     seedReadyTask();
     useTasksStore.getState().claimTaskReward(TASK.id);
 
@@ -171,6 +171,8 @@ describe("successful recovery", () => {
     expect(usePetStore.getState().happiness).toBe(70); // 50 + 20 care
     expect(useTasksStore.getState().tasks).toHaveLength(1);
     expect(useTasksStore.getState().tasks[0].id).toBe(TASK.id);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 
@@ -206,7 +208,7 @@ describe("successful recovery", () => {
 });
 
 describe("idempotent recovery", () => {
-  it("does not duplicate effects when recovery runs twice", () => {
+  it("does not duplicate effects when recovery runs twice", async () => {
     seedReadyTask();
     useTasksStore.getState().claimTaskReward(TASK.id);
 
@@ -219,12 +221,14 @@ describe("idempotent recovery", () => {
     expect(usePetStore.getState().categoryCompletions.kitchen).toBe(1);
     expect(usePetStore.getState().health).toBe(65);
     expect(useTasksStore.getState().tasks).toHaveLength(1);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 });
 
 describe("crash-window simulation", () => {
-  it("applies only the missing effects when some receipts already exist", () => {
+  it("applies only the missing effects when some receipts already exist", async () => {
     seedReadyTask();
     useTasksStore.getState().claimTaskReward(TASK.id);
     const grant = useTasksStore.getState().unsettledGrants[0];
@@ -241,10 +245,12 @@ describe("crash-window simulation", () => {
     expect(useTasksStore.getState().tasks).toHaveLength(1);
     expect(usePlayerStore.getState().streak).toBe(1);
     expect(usePetStore.getState().health).toBe(65);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 
-  it("clears a grant that is already fully applied", () => {
+  it("clears a grant that is already fully applied", async () => {
     seedReadyTask();
     useTasksStore.getState().claimTaskReward(TASK.id);
     recoverUnsettledGrants();
@@ -272,6 +278,8 @@ describe("crash-window simulation", () => {
     expect(usePlayerStore.getState().totalPoints).toBe(120);
     expect(usePetStore.getState().totalPointsEarned).toBe(20);
     expect(useTasksStore.getState().tasks).toHaveLength(1);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 });
@@ -343,7 +351,7 @@ describe("persistence migrations", () => {
 });
 
 describe("multiple unsettled grants", () => {
-  it("processes each grant independently", () => {
+  it("processes each grant independently", async () => {
     const todayGrant: UnsettledRewardGrant = {
       id: `${localDayString()}:wash-dishes`,
       taskId: "wash-dishes",
@@ -386,6 +394,8 @@ describe("multiple unsettled grants", () => {
     ]);
     expect(usePlayerStore.getState().streak).toBe(1);
     expect(usePlayerStore.getState().activeDaysCount).toBe(1);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
     // Care applied twice (once per grant).
     expect(usePetStore.getState().health).toBe(80); // 50+15+15
@@ -515,7 +525,7 @@ describe("streak bonus receipts", () => {
     return useTasksStore.getState().unsettledGrants[0];
   };
 
-  it("awards the +50 and the milestone exactly once across two recoveries", () => {
+  it("awards the +50 and the milestone exactly once across two recoveries", async () => {
     seedEntitledGrant();
 
     recoverUnsettledGrants();
@@ -529,10 +539,12 @@ describe("streak bonus receipts", () => {
         `${localDayString()}:${TASK.id}`
       ]?.streak,
     ).toBe(true);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 
-  it("does not duplicate the +50 when the player receipt exists but the pet milestone does not", () => {
+  it("does not duplicate the +50 when the player receipt exists but the pet milestone does not", async () => {
     const grant = seedEntitledGrant();
     const grantId = grant.id;
 
@@ -577,10 +589,12 @@ describe("streak bonus receipts", () => {
     expect(
       usePetStore.getState().appliedRewardGrants[grantId]?.streakMilestone,
     ).toBe(3);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 
-  it("restores the +50 when the pet milestone receipt persisted but the player streak receipt did not", () => {
+  it("restores the +50 when the pet milestone receipt persisted but the player streak receipt did not", async () => {
     const grant = seedEntitledGrant();
     const grantId = grant.id;
 
@@ -628,6 +642,8 @@ describe("streak bonus receipts", () => {
     expect(
       usePetStore.getState().appliedRewardGrants[grantId]?.streakMilestone,
     ).toBe(3);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 
@@ -646,7 +662,7 @@ describe("streak bonus receipts", () => {
 });
 
 describe("post-midnight recovery of a today's-roll grant", () => {
-  it("awards the reward but does not mint activity, streak, or a milestone bonus", () => {
+  it("awards the reward but does not mint activity, streak, or a milestone bonus", async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date(2026, 4, 28, 0, 1, 0));
     const grant: UnsettledRewardGrant = {
@@ -687,6 +703,8 @@ describe("post-midnight recovery of a today's-roll grant", () => {
     expect(
       usePlayerStore.getState().appliedRewardGrants[grant.id]?.streak,
     ).toBeUndefined();
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toHaveLength(0);
   });
 });
