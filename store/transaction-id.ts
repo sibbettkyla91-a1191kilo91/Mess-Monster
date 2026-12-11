@@ -75,25 +75,32 @@ function maxSeqIn(value: unknown, max: number): number {
  * A fresh transaction id, or null when the saves are not all read yet or
  * the sequence is exhausted (the caller refuses the action).
  */
-export function allocateTransactionId(
-  kind: TransactionKind,
-  now: number = Date.now(),
-): string | null {
+/**
+ * True when new transactions may start: every save has been read and the
+ * sequence is not exhausted (exhaustion is reported once per process).
+ */
+export function transactionIdsAvailable(): boolean {
   if (next === null) {
-    if (!allSavesReady()) return null;
+    if (!allSavesReady()) return false;
     let max = 0;
     for (const { store } of SAVES) max = maxSeqIn(store().getState(), max);
     next = max + 1;
   }
-  if (!Number.isSafeInteger(next)) {
-    if (!exhaustionReported) {
-      exhaustionReported = true;
-      const error = new Error("transaction id sequence exhausted");
-      if (__DEV__) console.warn("[transaction-id]", error.message);
-      reportError(error, { next }, "transaction-id");
-    }
-    return null;
+  if (Number.isSafeInteger(next)) return true;
+  if (!exhaustionReported) {
+    exhaustionReported = true;
+    const error = new Error("transaction id sequence exhausted");
+    if (__DEV__) console.warn("[transaction-id]", error.message);
+    reportError(error, { next }, "transaction-id");
   }
+  return false;
+}
+
+export function allocateTransactionId(
+  kind: TransactionKind,
+  now: number = Date.now(),
+): string | null {
+  if (!transactionIdsAvailable() || next === null) return null;
   const id = `${kind}~${next}~${Math.max(0, Math.floor(now))}`;
   next += 1;
   return id;

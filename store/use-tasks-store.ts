@@ -17,7 +17,10 @@ import {
   safeMigrate,
   stringOr,
 } from "./safe-persist";
-import { allocateTransactionId } from "./transaction-id";
+import {
+  allocateTransactionId,
+  transactionIdsAvailable,
+} from "./transaction-id";
 import { CleaningTask, TaskCategory } from "./types";
 
 function todayStr(): string {
@@ -58,8 +61,9 @@ export interface TaskProgress {
     /**
      * Earned while no transaction id could be allocated (saves not all read
      * yet, or the sequence exhausted). Not a legacy source: it never takes a
-     * legacy id. An id is allocated at claim or rollover; until one can be,
-     * the reward stays on the roll, unclaimable, and nothing is lost.
+     * legacy id. Its id (pendingEarnId) is fixed at claim or rollover once
+     * transactions are available; until then the reward stays on the roll,
+     * unclaimable, and nothing is lost.
      */
     idPending?: true;
   };
@@ -204,6 +208,43 @@ type AdoptionInput = Pick<
  * the same ids: one earn can never acquire two usable ids. Returns null
  * when there is nothing to adopt.
  */
+/** Every reward id this tasks state already uses. */
+function usedRewardIds(
+  s: Pick<
+    TasksState,
+    | "pendingRewards"
+    | "taskProgress"
+    | "unsettledGrants"
+    | "appliedRewardGrants"
+  >,
+): Set<string> {
+  const used = new Set<string>([
+    ...s.pendingRewards.map((r) => r.id),
+    ...s.unsettledGrants.map((g) => g.id),
+    ...Object.keys(s.appliedRewardGrants),
+  ]);
+  for (const p of Object.values(s.taskProgress)) {
+    if (p.rewardInfo?.earnId) used.add(p.rewardInfo.earnId);
+  }
+  return used;
+}
+
+/**
+ * The id of an idPending reward of today's roll: `gp~k~${date}:${taskId}`,
+ * k the smallest unused in this tasks state. Like legacy adoption it is
+ * derived from the tasks state alone, and the source keeps idPending on
+ * disk until a tasks write carrying the id (or the claim) lands. So if the
+ * claim's tasks writes fail while its effects land, the next launch derives
+ * the same id and those effects' receipts block a second payment.
+ */
+function pendingEarnId(s: AdoptionInput, taskId: string): string {
+  const used = usedRewardIds(s);
+  const x = `${s.dailyRollDate}:${taskId}`;
+  let k = 1;
+  while (used.has(`gp~${k}~${x}`)) k += 1;
+  return `gp~${k}~${x}`;
+}
+
 export function adoptLegacySources(
   s: AdoptionInput,
 ): Pick<TasksState, "pendingRewards" | "taskProgress"> | null {
@@ -227,14 +268,7 @@ export function adoptLegacySources(
   }
   if (groups.size === 0) return null;
 
-  const used = new Set<string>([
-    ...s.pendingRewards.map((r) => r.id),
-    ...s.unsettledGrants.map((g) => g.id),
-    ...Object.keys(s.appliedRewardGrants),
-  ]);
-  for (const p of Object.values(s.taskProgress)) {
-    if (p.rewardInfo?.earnId) used.add(p.rewardInfo.earnId);
-  }
+  const used = usedRewardIds(s);
   const intentIds = new Set(s.unsettledGrants.map((g) => g.id));
 
   const pendingRewards = [...s.pendingRewards];
@@ -465,7 +499,9 @@ export const useTasksStore = create<TasksState>()(
             continue;
           let id = todayRewardId(s, taskId, progress);
           if (progress.rewardInfo.idPending) {
-            const fresh = allocateTransactionId("g");
+            const fresh = transactionIdsAvailable()
+              ? pendingEarnId(s, taskId)
+              : null;
             if (!fresh) {
               // Still no id: keep the earned reward on the roll, as is.
               carriedProgress[taskId] = progress;
@@ -542,10 +578,11 @@ export const useTasksStore = create<TasksState>()(
           progress?.state === "reward_ready" &&
           progress.rewardInfo?.idPending
         ) {
-          // Earned without an id: allocate one now, or refuse the claim
-          // (the reward stays ready; nothing is lost).
-          const id = allocateTransactionId("g");
-          if (!id) return null;
+          // Earned without an id: fix its tasks-derived id now, or refuse
+          // the claim while transactions are unavailable (the reward stays
+          // ready; nothing is lost).
+          if (!transactionIdsAvailable()) return null;
+          const id = pendingEarnId(s, taskId);
           progress = {
             ...progress,
             rewardInfo: withEarnId(progress.rewardInfo, id),

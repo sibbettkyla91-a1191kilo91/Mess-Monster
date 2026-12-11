@@ -1825,7 +1825,7 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
     expect(snap(await launch())).toEqual(before);
   });
 
-  it("an earn while a save is not read yet gets a fresh id at claim, not a legacy one", async () => {
+  it("an earn while a save is not read yet gets its pending id at claim, not a legacy one", async () => {
     const app = await freshInstall();
     const before = snap(app);
     const read = jest
@@ -1842,12 +1842,12 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
     expect(claimToday(app)).toBe(true);
     await settle();
     const grantIds = Object.keys(app.tasks.getState().appliedRewardGrants);
-    expect(grantIds).toHaveLength(1);
-    expect(seqOf(grantIds[0])).toBeGreaterThan(0);
+    const today = app.tasks.getState().dailyRollDate;
+    expect(grantIds).toEqual([`gp~1~${today}:${TASK}`]);
     expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
   });
 
-  it("a reward earned without an id is carried at rollover under a fresh id once one can be allocated", async () => {
+  it("a reward earned without an id is carried at rollover under its pending id once ids are available", async () => {
     const app = await freshInstall();
     const read = jest
       .spyOn(app.health, "saveReadStatus")
@@ -1858,7 +1858,7 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
     read.mockRestore();
     await carryToPending(app);
     const [carried] = app.tasks.getState().pendingRewards;
-    expect(seqOf(carried.id)).toBeGreaterThan(0);
+    expect(carried.id).toMatch(/^gp~1~\d{4}-\d{2}-\d{2}:wash-dishes$/);
     expect(carried.rewardInfo.idPending).toBeUndefined();
     expect(carried.rewardInfo.earnId).toBe(carried.id);
   });
@@ -1880,5 +1880,60 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
     claimPending(app);
     await settle();
     expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 40);
+  });
+});
+
+describe("C2: an idPending reward never gets two usable ids across a crash", () => {
+  async function persistPendingEarn(): Promise<Snap> {
+    const app = await freshInstall();
+    const before = snap(app);
+    const read = jest
+      .spyOn(app.health, "saveReadStatus")
+      .mockImplementation((name: unknown) =>
+        name === "mm-pet" ? "reading" : "ready",
+      );
+    await earn(app); // reaches disk as idPending
+    read.mockRestore();
+    expect(diskState("mm-tasks").taskProgress[TASK].rewardInfo.idPending).toBe(
+      true,
+    );
+    return before;
+  }
+
+  it("claim-time id: every tasks write fails while the points land; restart and reclaim pays once", async () => {
+    const before = await persistPendingEarn();
+    const app = await launch(); // ids available again
+    mockDisk.fail.add("mm-tasks");
+    expect(claimToday(app)).toBe(true);
+    await settle();
+    mockDisk.fail.clear();
+    const next = await launch();
+    expect(next.tasks.getState().taskProgress[TASK].state).toBe("reward_ready");
+    claimToday(next);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 20);
+    expect(after.history).toBe(before.history + 1);
+    expect(after.intents).toBe(0);
+  });
+
+  it("rollover-time id: every tasks write fails while the points land; restart, roll over and reclaim pays once", async () => {
+    const before = await persistPendingEarn();
+    const app = await launch();
+    mockDisk.fail.add("mm-tasks");
+    app.tasks.setState({ dailyRollDate: "2000-01-01" });
+    app.tasks.getState().refreshDailyRoll();
+    expect(claimPending(app)).toBe(true);
+    await settle();
+    mockDisk.fail.clear();
+    const next = await launch();
+    next.tasks.setState({ dailyRollDate: "2000-01-01" });
+    next.tasks.getState().refreshDailyRoll();
+    expect(claimPending(next)).toBe(true);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 20);
+    expect(after.history).toBe(before.history + 1);
+    expect(after.intents).toBe(0);
   });
 });
