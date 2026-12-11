@@ -48,6 +48,11 @@ function storesHydrated(): boolean {
 
 let purchaseInFlight = false;
 
+/** True only inside a live purchase (retention pass precondition). */
+export function isPurchaseInFlight(): boolean {
+  return purchaseInFlight;
+}
+
 /**
  * True when `monster`'s shop sells this item and its progression level
  * (derived from that monster's lifetime points) has reached the unlock.

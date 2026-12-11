@@ -19,6 +19,7 @@ import {
   subscribeUnsettledGrantRecovery,
 } from "@/store/recover-unsettled-grants";
 import { subscribeUnsettledPurchaseRecovery } from "@/store/recover-unsettled-purchases";
+import { subscribeRetentionPass } from "@/store/retention-pass";
 import {
   recoverUnsettledMilestones,
   subscribeUnsettledMilestoneRecovery,
@@ -88,6 +89,9 @@ function RootLayout() {
   useEffect(() => subscribeUnsettledFeedRecovery(), []);
   // Progression milestones (pet slice claimed-mark + player/store payout).
   useEffect(() => subscribeUnsettledMilestoneRecovery(), []);
+  // Receipt retention (C5). Disabled: subscribes to nothing until the
+  // V2-06 conditions are met and RETENTION_PASS_ENABLED is turned on.
+  useEffect(() => subscribeRetentionPass(), []);
 
   return (
     <AppErrorBoundary>

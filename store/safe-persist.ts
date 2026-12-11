@@ -105,7 +105,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
       // Memory is about to be replaced by what is on disk: no earlier
       // snapshot may acknowledge a change for this save any more.
       noteSaveReadStarted(name);
-      noteLaunchReadStarted(name);
+      const launchAttempt = noteLaunchReadStarted(name);
       const attempt = beginSaveRead(name);
       let raw: string | null;
       try {
@@ -116,7 +116,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         throw new SaveReadError(name, error);
       }
       if (raw == null) {
-        noteLaunchReadOutcome(name, "absent");
+        noteLaunchReadOutcome(name, launchAttempt, "absent");
         settleSaveRead(name, attempt, "ready");
         return null;
       }
@@ -127,8 +127,10 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         }
         noteLaunchReadOutcome(
           name,
+          launchAttempt,
           "parsed",
           typeof parsed.version === "number" ? parsed.version : undefined,
+          parsed.state,
         );
         settleSaveRead(name, attempt, "ready");
         return parsed as StorageValue<S>;
@@ -144,7 +146,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         settleSaveRead(name, attempt, "failed");
         throw new SaveReadError(name, backupError);
       }
-      noteLaunchReadOutcome(name, "reset-corrupt");
+      noteLaunchReadOutcome(name, launchAttempt, "reset-corrupt");
       settleSaveRead(name, attempt, "ready");
       return null;
     },
@@ -193,10 +195,10 @@ export function safeMigrate(
   return (persistedState, version) => {
     try {
       const migrated = migrate(persistedState, version);
-      noteLaunchMigration(name, false);
+      noteLaunchMigration(name, persistedState, migrated, false);
       return migrated;
     } catch (error) {
-      noteLaunchMigration(name, true);
+      noteLaunchMigration(name, persistedState, persistedState, true);
       report(error, { name, phase: "migrate", version });
       return persistedState;
     }
