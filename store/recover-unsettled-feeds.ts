@@ -6,7 +6,9 @@ import {
   useStoreStore,
 } from "./use-store-store";
 import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
+import { allocateTransactionId } from "./transaction-id";
 import { usePlayerStore } from "./use-player-store";
+import { useTasksStore } from "./use-tasks-store";
 
 /**
  * Feed writes two persisted stores: the snack leaves the bag (store) and
@@ -23,6 +25,7 @@ import { usePlayerStore } from "./use-player-store";
 
 function storesHydrated(): boolean {
   return (
+    useTasksStore.persist.hasHydrated() &&
     useStoreStore.persist.hasHydrated() &&
     usePetStore.persist.hasHydrated() &&
     usePlayerStore.persist.hasHydrated()
@@ -30,14 +33,6 @@ function storesHydrated(): boolean {
 }
 
 let feedInFlight = false;
-
-// Same-millisecond feeds must not share an id, or the second one would
-// settle against the first one's receipts and silently do nothing.
-let feedSeq = 0;
-function nextFeedId(itemId: string): string {
-  feedSeq += 1;
-  return `${Date.now()}:${feedSeq}:feed:${itemId}`;
-}
 
 function applyOneFeed(feed: UnsettledFeed): void {
   const storeReceipt = useStoreStore.getState().appliedFeeds[feed.id];
@@ -117,8 +112,11 @@ export function executeFeed(itemId: string, monster?: MonsterId): boolean {
     );
     if (!item || getItemType(item) !== "food") return false;
 
+    // A fresh transaction id (C2); none until every save has been read.
+    const id = allocateTransactionId("f");
+    if (!id) return false;
     const feed: UnsettledFeed = {
-      id: nextFeedId(itemId),
+      id,
       itemId,
       monsterId,
     };

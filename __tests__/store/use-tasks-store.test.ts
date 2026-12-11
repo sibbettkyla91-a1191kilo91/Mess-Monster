@@ -139,7 +139,10 @@ describe("claimTaskReward", () => {
 
     const claimed = useTasksStore.getState().claimTaskReward(taskId);
 
-    expect(claimed?.rewardInfo).toEqual(rewardInfo);
+    // A reward seeded without an id is a legacy source: adopted under its
+    // legacy id before the claim (C2).
+    const legacyId = `${useTasksStore.getState().dailyRollDate}:${taskId}`;
+    expect(claimed?.rewardInfo).toEqual({ ...rewardInfo, earnId: legacyId });
     expect(useTasksStore.getState().taskProgress[taskId].state).toBe("claimed");
   });
 

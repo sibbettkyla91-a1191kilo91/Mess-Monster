@@ -6,7 +6,9 @@ import {
   UnsettledPurchase,
   useStoreStore,
 } from "./use-store-store";
+import { allocateTransactionId } from "./transaction-id";
 import { usePlayerStore } from "./use-player-store";
+import { useTasksStore } from "./use-tasks-store";
 import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
 
 /**
@@ -32,6 +34,7 @@ import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
 
 function storesHydrated(): boolean {
   return (
+    useTasksStore.persist.hasHydrated() &&
     useStoreStore.persist.hasHydrated() &&
     usePlayerStore.persist.hasHydrated() &&
     usePetStore.persist.hasHydrated()
@@ -51,15 +54,6 @@ export function isItemUnlockedFor(item: StoreItem, monster: MonsterId): boolean 
   if (!item.unlock) return true;
   const xp = usePetStore.getState().byMonster[monster]?.totalPointsEarned ?? 0;
   return levelForXp(xp) >= item.unlock.level;
-}
-
-// Two purchases inside the same millisecond would otherwise share an id and
-// the second would settle against the first one's receipts as a silent
-// no-op while still reporting success.
-let purchaseSeq = 0;
-function nextPurchaseId(itemId: string): string {
-  purchaseSeq += 1;
-  return `${Date.now()}:${purchaseSeq}:${itemId}`;
 }
 
 function applyOnePurchase(purchase: UnsettledPurchase): void {
@@ -114,8 +108,11 @@ export function executePaidShopPurchase(item: StoreItem): boolean {
     const monsterId = resolveMonsterId(
       usePlayerStore.getState().selectedMonster,
     );
+    // A fresh transaction id (C2); none until every save has been read.
+    const id = allocateTransactionId("p");
+    if (!id) return false;
     const purchase: UnsettledPurchase = {
-      id: nextPurchaseId(item.id),
+      id,
       itemId: item.id,
       price: item.price,
       autoConsume: false,

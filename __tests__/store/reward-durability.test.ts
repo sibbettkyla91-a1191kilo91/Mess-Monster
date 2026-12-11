@@ -1311,3 +1311,477 @@ describe("C1-R01 fix: cost and bounds", () => {
     expect(snap(app).intents).toBe(0);
   });
 });
+
+// ─── C2: transaction identity and legacy adoption ───────────────────────────
+
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+
+function seqOf(id: string | undefined): number {
+  const m = /^[gpf]~(\d+)~\d+$/.exec(id ?? "");
+  if (!m) throw new Error(`not a new-format id: ${id}`);
+  return Number(m[1]);
+}
+
+function earnIdOf(app: App, taskId = TASK): string | undefined {
+  return app.tasks.getState().taskProgress[taskId]?.rewardInfo?.earnId;
+}
+
+function legacyPending(id: string, taskId = TASK) {
+  return {
+    id,
+    taskId,
+    label: "Wash dishes",
+    category: "kitchen",
+    pointValue: 20,
+    earnedDate: id.split(":")[0],
+    hasPhoto: false,
+    rewardInfo: REWARD,
+  };
+}
+
+/** A save written by a pre-C2 build: patch mm-tasks on disk, then relaunch. */
+async function legacyLaunch(
+  patch: (today: string) => Record<string, unknown>,
+  disk: Record<string, (s: Record<string, any>) => object> = {},
+): Promise<{ app: App; today: string; before: Snap }> {
+  const first = await freshInstall();
+  const today = first.tasks.getState().dailyRollDate as string;
+  const before = snap(first);
+  const tasks = { ...diskState("mm-tasks"), ...patch(today) };
+  mockDisk.data.set("mm-tasks", JSON.stringify({ state: tasks, version: 3 }));
+  for (const [key, edit] of Object.entries(disk)) {
+    mockDisk.data.set(
+      key,
+      JSON.stringify({
+        ...JSON.parse(mockDisk.data.get(key)!),
+        state: edit(diskState(key)),
+      }),
+    );
+  }
+  return { app: await launch(), today, before };
+}
+
+function claimPendingId(app: App, id: string): boolean {
+  const got = app.tasks.getState().claimPendingReward(id);
+  app.grants.recoverUnsettledGrants();
+  return got != null;
+}
+
+function pendingIds(app: App): string[] {
+  return app.tasks.getState().pendingRewards.map((r: { id: string }) => r.id);
+}
+
+describe("C2 ID-1..9: transaction identity", () => {
+  it("ID-1: seeds past every id in every store (intents, receipts, stubs, sources)", async () => {
+    type Edit = (s: any) => object;
+    const cases: [string, Edit, number][] = [
+      [
+        "mm-tasks",
+        (s) => ({ ...s, appliedRewardGrants: { "g~40~1": { history: true } } }),
+        40,
+      ],
+      [
+        "mm-player",
+        (s) => ({ ...s, appliedRewardGrants: { "g~41~1": { points: true } } }),
+        41,
+      ],
+      [
+        "mm-pet",
+        (s) => ({ ...s, appliedFeeds: { "f~42~1": { retired: true } } }),
+        42,
+      ],
+      [
+        "mm-store-owned",
+        (s) => ({ ...s, appliedPurchases: { "p~43~1": { retired: true } } }),
+        43,
+      ],
+      [
+        "mm-tasks",
+        (s) => ({
+          ...s,
+          pendingRewards: [{ ...legacyPending("x"), id: "g~44~1" }],
+        }),
+        44,
+      ],
+    ];
+    for (const [key, edit, seq] of cases) {
+      const { app } = await legacyLaunch(() => ({}), { [key]: edit });
+      await earn(app);
+      expect([key, seqOf(earnIdOf(app))]).toEqual([key, seq + 1]);
+    }
+  });
+
+  it("ID-2: ids are strictly increasing within a session, across kinds", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    await earn(app, TASK2);
+    const food = app.items.STORE_ITEMS.find(
+      (i: { monster: string; unlock?: unknown }) =>
+        i.monster === "nilly" &&
+        !i.unlock &&
+        app.items.getItemType(i) === "food",
+    );
+    expect(app.purchases.executePaidShopPurchase(food)).toBe(true);
+    const purchaseId = Object.keys(app.store.getState().appliedPurchases)[0];
+    const seqs = [earnIdOf(app), earnIdOf(app, TASK2), purchaseId].map(seqOf);
+    expect(seqs[1]).toBeGreaterThan(seqs[0]);
+    expect(seqs[2]).toBeGreaterThan(seqs[1]);
+  });
+
+  it("ID-3: after a restart with partial-deletion leftovers, no new id equals a leftover", async () => {
+    const { app } = await legacyLaunch(() => ({}), {
+      "mm-player": (s) => ({
+        ...s,
+        appliedRewardGrants: { "g~70~1": { points: true } },
+      }),
+      "mm-pet": (s) => ({
+        ...s,
+        appliedRewardGrants: { "g~69~1": { care: true } },
+      }),
+    });
+    await earn(app);
+    expect(seqOf(earnIdOf(app))).toBe(71);
+  });
+
+  it("ID-4: a date rollback re-earns the same task: a distinct id, paid exactly once each", async () => {
+    const app = await freshInstall();
+    const before = snap(app);
+    await earn(app);
+    const first = earnIdOf(app);
+    claimToday(app);
+    await settle();
+    // The clock goes back: the same roll offers the same task again.
+    app.tasks
+      .getState()
+      .setTaskProgress(TASK, { state: "idle", hasPhoto: false });
+    await earn(app);
+    expect(earnIdOf(app)).not.toBe(first);
+    claimToday(app);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 40);
+    expect(after.history).toBe(before.history + 2);
+  });
+
+  it("ID-5 / AD-5: sources sharing a legacy id get distinct ids, each paid once", async () => {
+    const { app, today, before } = await legacyLaunch((d) => ({
+      pendingRewards: [
+        legacyPending(`${d}:${TASK}`),
+        legacyPending(`${d}:${TASK}`),
+      ],
+      taskProgress: {
+        [TASK]: { state: "reward_ready", hasPhoto: false, rewardInfo: REWARD },
+      },
+    }));
+    const x = `${today}:${TASK}`;
+    expect(pendingIds(app)).toEqual([x, `ga~1~${x}`]);
+    expect(earnIdOf(app)).toBe(`ga~2~${x}`);
+    claimPendingId(app, x);
+    claimPendingId(app, `ga~1~${x}`);
+    claimToday(app);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 60);
+    expect(after.history).toBe(before.history + 3);
+    expect(after.intents).toBe(0);
+  });
+
+  it("ID-6: same-millisecond purchases and feeds after a clock rollback get distinct ids", async () => {
+    const app = await freshInstall();
+    const food = app.items.STORE_ITEMS.find(
+      (i: { monster: string; unlock?: unknown }) =>
+        i.monster === "nilly" &&
+        !i.unlock &&
+        app.items.getItemType(i) === "food",
+    );
+    const now = jest.spyOn(Date, "now").mockReturnValue(1_000); // years in the past
+    try {
+      expect(app.purchases.executePaidShopPurchase(food)).toBe(true);
+      expect(app.purchases.executePaidShopPurchase(food)).toBe(true);
+      expect(app.feeds.executeFeed(food.id, "nilly")).toBe(true);
+      expect(app.feeds.executeFeed(food.id, "nilly")).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+    await settle();
+    const s = app.store.getState();
+    expect(Object.keys(s.appliedPurchases)).toHaveLength(2);
+    expect(Object.keys(app.pet.getState().appliedFeeds)).toHaveLength(2);
+    const after = snap(await launch());
+    expect(after.health).toBe(50 + 16);
+    expect(after.bag[food.id] ?? 0).toBe(0);
+  });
+
+  it("ID-7 / AD-6: legacy adoption — history means a fresh id that pays; an orphan keeps its id and completes", async () => {
+    // (a) The legacy id already has history: an earlier, different earn.
+    {
+      const { app, today, before } = await legacyLaunch((d) => ({
+        pendingRewards: [legacyPending(`${d}:${TASK}`)],
+        appliedRewardGrants: { [`${d}:${TASK}`]: { history: true } },
+      }));
+      const x = `${today}:${TASK}`;
+      expect(pendingIds(app)).toEqual([`ga~1~${x}`]);
+      claimPending(app);
+      await settle();
+      expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
+    }
+    // (b) No history, but an orphan points receipt from this same earn
+    // (its claim landed on the player only). The first source keeps the id:
+    // points are not paid twice; the second source pays in full.
+    {
+      const { app, today, before } = await legacyLaunch(
+        (d) => ({
+          pendingRewards: [
+            legacyPending(`${d}:${TASK}`),
+            legacyPending(`${d}:${TASK}`),
+          ],
+        }),
+        {
+          "mm-player": (s) => ({
+            ...s,
+            totalPoints: s.totalPoints + 20,
+            appliedRewardGrants: {
+              [`${localDay()}:${TASK}`]: { points: true },
+            },
+          }),
+        },
+      );
+      const x = `${today}:${TASK}`;
+      expect(pendingIds(app)).toEqual([x, `ga~1~${x}`]);
+      claimPendingId(app, x);
+      claimPendingId(app, `ga~1~${x}`);
+      await settle();
+      const after = snap(await launch());
+      // 20 from the orphan already on disk + 20 for the second source.
+      expect(after.totalPoints).toBe(before.totalPoints + 40);
+      expect(after.history).toBe(before.history + 2);
+    }
+  });
+
+  it("ID-8: the earn id survives rollover, claim, restart and recovery unchanged", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const id = earnIdOf(app)!;
+    await carryToPending(app);
+    expect(pendingIds(app)).toEqual([id]);
+    const again = await launch();
+    expect(pendingIds(again)).toEqual([id]);
+    mockDisk.fail.add("mm-player");
+    claimPending(again);
+    await settle();
+    expect(again.tasks.getState().unsettledGrants[0].id).toBe(id);
+    mockDisk.fail.clear();
+    const after = await launch(); // recovery completes the intent
+    expect(after.player.getState().appliedRewardGrants[id]).toBeDefined();
+    expect(after.tasks.getState().appliedRewardGrants[id]?.history).toBe(true);
+  });
+
+  it("ID-9: the allocator refuses until all four saves are read", async () => {
+    resetDisk();
+    const app = coldStart();
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const ids = require("@/store/transaction-id");
+    expect(ids.allocateTransactionId("g")).toBeNull();
+    await settle();
+    expect(seqOf(ids.allocateTransactionId("g"))).toBe(1);
+    void app;
+  });
+});
+
+function localDay(): string {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require("@/utils/local-day").localDayString();
+}
+
+describe("C2 AD-1..9: legacy adoption durability", () => {
+  const collision = (d: string) => ({
+    pendingRewards: [legacyPending(`${d}:${TASK}`)],
+    appliedRewardGrants: { [`${d}:${TASK}`]: { history: true } },
+  });
+
+  it("AD-1: the adoption write fails, then a claim's write carries it: paid once", async () => {
+    const first = await freshInstall();
+    const before = snap(first);
+    const d = first.tasks.getState().dailyRollDate;
+    mockDisk.data.set(
+      "mm-tasks",
+      JSON.stringify({
+        state: { ...diskState("mm-tasks"), ...collision(d) },
+        version: 3,
+      }),
+    );
+    mockDisk.fail.add("mm-tasks");
+    const app = await launch(); // adoption is in memory only
+    expect(diskState("mm-tasks").pendingRewards[0].id).toBe(`${d}:${TASK}`);
+    mockDisk.fail.clear();
+    claimPending(app);
+    await settle();
+    expect(diskState("mm-tasks").pendingRewards).toEqual([]);
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 20);
+    expect(after.intents).toBe(0);
+  });
+
+  it("AD-2: every tasks write fails while the claim's points land: the next launch re-derives the same id, no second payment", async () => {
+    const first = await freshInstall();
+    const before = snap(first);
+    const d = first.tasks.getState().dailyRollDate;
+    mockDisk.data.set(
+      "mm-tasks",
+      JSON.stringify({
+        state: { ...diskState("mm-tasks"), ...collision(d) },
+        version: 3,
+      }),
+    );
+    mockDisk.fail.add("mm-tasks");
+    const app = await launch();
+    claimPending(app);
+    await settle();
+    const used = `ga~1~${d}:${TASK}`;
+    expect(diskState("mm-player").appliedRewardGrants[used]?.points).toBe(true);
+    mockDisk.fail.clear();
+    // Tasks on disk is still the pre-C2 save: the reward is offered again.
+    const next = await launch();
+    expect(pendingIds(next)).toEqual([used]);
+    claimPending(next);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 20);
+    expect(after.history).toBe(before.history + 1);
+    expect(after.intents).toBe(0);
+  });
+
+  it("AD-3: a restart right after adoption is a no-op", async () => {
+    const { app } = await legacyLaunch(collision);
+    await settle();
+    const ids = pendingIds(app);
+    const raw = mockDisk.data.get("mm-tasks");
+    const again = await launch();
+    expect(pendingIds(again)).toEqual(ids);
+    expect(mockDisk.data.get("mm-tasks")).toBe(raw);
+  });
+
+  it("AD-4: a legacy intent and a source sharing its id: recovery and adoption in either order pay each once", async () => {
+    const { app, before, today } = await legacyLaunch((d) => ({
+      pendingRewards: [legacyPending(`${d}:${TASK}`)],
+      unsettledGrants: [
+        {
+          ...legacyPending(`${d}:${TASK}`),
+          claimedAt: Date.now(),
+          countsTowardActivity: false,
+        },
+      ],
+    }));
+    expect(pendingIds(app)).toEqual([`ga~1~${today}:${TASK}`]);
+    expect(snap(app).intents).toBe(0); // recovery completed the legacy intent
+    const restarted = await launch(); // restart between migration and the claim
+    claimPending(restarted);
+    await settle();
+    const after = snap(await launch());
+    expect(after.totalPoints).toBe(before.totalPoints + 40);
+    expect(after.history).toBe(before.history + 2);
+  });
+
+  it("AD-7: a failed adoption write leaves the disk wholly legacy (no partial migration)", async () => {
+    const first = await freshInstall();
+    const d = first.tasks.getState().dailyRollDate;
+    const legacy = {
+      ...diskState("mm-tasks"),
+      ...collision(d),
+      taskProgress: {
+        [TASK2]: { state: "reward_ready", hasPhoto: false, rewardInfo: REWARD },
+      },
+    };
+    mockDisk.data.set(
+      "mm-tasks",
+      JSON.stringify({ state: legacy, version: 3 }),
+    );
+    mockDisk.fail.add("mm-tasks");
+    const app = await launch();
+    expect(pendingIds(app)[0]).toMatch(/^ga~/);
+    expect(earnIdOf(app, TASK2)).toBe(`${d}:${TASK2}`);
+    expect(diskState("mm-tasks")).toEqual(legacy);
+    mockDisk.fail.clear();
+  });
+
+  it("AD-8: a tasks reset with surviving receipts: new ids skip them, nothing is inherited", async () => {
+    const first = await freshInstall();
+    const before = snap(first);
+    void first;
+    mockDisk.data.set("mm-tasks", "{not json");
+    const p = diskState("mm-player");
+    mockDisk.data.set(
+      "mm-player",
+      JSON.stringify({
+        ...JSON.parse(mockDisk.data.get("mm-player")!),
+        state: {
+          ...p,
+          appliedRewardGrants: {
+            "g~30~1": { points: true },
+            "ga~1~2026-01-01:x": { points: true },
+          },
+        },
+      }),
+    );
+    const app = await launch();
+    await earn(app);
+    expect(seqOf(earnIdOf(app))).toBe(31);
+    claimToday(app);
+    await settle();
+    expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
+  });
+
+  it("AD-9: malformed seqs are ignored; an exhausted sequence refuses new ids, and gameplay falls back safely", async () => {
+    {
+      const { app } = await legacyLaunch(() => ({}), {
+        "mm-player": (s) => ({
+          ...s,
+          appliedRewardGrants: {
+            "g~abc~1": { points: true },
+            "g~99999999999999999999~1": { points: true },
+            "g~-5~1": { points: true },
+            "g~7~1": { points: true },
+          },
+        }),
+      });
+      await earn(app);
+      expect(seqOf(earnIdOf(app))).toBe(8);
+    }
+    {
+      const { app, today, before } = await legacyLaunch(() => ({}), {
+        "mm-player": (s) => ({
+          ...s,
+          appliedRewardGrants: { [`g~${MAX_SAFE}~1`]: { points: true } },
+        }),
+      });
+      await earn(app);
+      expect(earnIdOf(app)).toBeUndefined(); // no id: stays legacy
+      expect(app.feeds.executeFeed("anything", "nilly")).toBe(false);
+      claimToday(app); // adopted under its legacy id, then paid
+      await settle();
+      expect(
+        app.tasks.getState().appliedRewardGrants[`${today}:${TASK}`]?.history,
+      ).toBe(true);
+      expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
+    }
+  });
+
+  it("adoption runs before the day rollover moves legacy sources", async () => {
+    const { app, before } = await legacyLaunch(() => ({
+      dailyRollDate: "2000-01-01",
+      pendingRewards: [legacyPending(`2000-01-01:${TASK}`)],
+      taskProgress: {
+        [TASK]: { state: "reward_ready", hasPhoto: false, rewardInfo: REWARD },
+      },
+      appliedRewardGrants: { [`2000-01-01:${TASK}`]: { history: true } },
+    }));
+    const x = `2000-01-01:${TASK}`;
+    // Both were adopted under the roll date they were earned on, pending
+    // first, before rollover carried today's entry into the queue.
+    expect(pendingIds(app)).toEqual([`ga~1~${x}`, `ga~2~${x}`]);
+    claimPending(app);
+    claimPending(app);
+    await settle();
+    expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 40);
+  });
+});

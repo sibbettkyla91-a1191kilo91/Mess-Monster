@@ -230,6 +230,8 @@ describe("reload", () => {
     mockResolvers["mm-store-owned"](STORE_SAVE);
     mockResolvers["mm-pet"](PET_SAVE);
     mockResolvers["mm-player"](PLAYER_SAVE);
+    // Feeds take a transaction id, which needs every save read (C2).
+    mockResolvers["mm-tasks"](null);
     await flushHydration();
 
     expect(s.executeFeed("food-cookie")).toBe(true);
