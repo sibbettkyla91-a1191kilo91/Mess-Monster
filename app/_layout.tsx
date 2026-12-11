@@ -10,6 +10,7 @@ import { AppState } from "react-native";
 import "react-native-reanimated";
 
 import { AppErrorBoundary } from "@/components/app-error-boundary";
+import { Cap4ProbeScreen } from "@/components/cap4-probe-screen";
 import { useColorScheme } from "@/hooks/use-color-scheme";
 import { usePetStore } from "@/store/use-pet-store";
 import { useTasksStore } from "@/store/use-tasks-store";
@@ -19,6 +20,7 @@ import {
   subscribeUnsettledGrantRecovery,
 } from "@/store/recover-unsettled-grants";
 import { subscribeUnsettledPurchaseRecovery } from "@/store/recover-unsettled-purchases";
+import { subscribeRetentionPass } from "@/store/retention-pass";
 import {
   recoverUnsettledMilestones,
   subscribeUnsettledMilestoneRecovery,
@@ -27,6 +29,7 @@ import {
   initSessionWelcome,
   noteReturnFromLastSession,
 } from "@/store/use-session-store";
+import { isCap4Build } from "@/utils/cap4-probe";
 import { initCrashReporting, wrapRoot } from "@/utils/crash-reporting";
 import { initNotifications } from "@/utils/daily-nudge";
 
@@ -88,6 +91,9 @@ function RootLayout() {
   useEffect(() => subscribeUnsettledFeedRecovery(), []);
   // Progression milestones (pet slice claimed-mark + player/store payout).
   useEffect(() => subscribeUnsettledMilestoneRecovery(), []);
+  // Receipt retention (C5). Disabled: subscribes to nothing until the
+  // V2-06 conditions are met and RETENTION_PASS_ENABLED is turned on.
+  useEffect(() => subscribeRetentionPass(), []);
 
   return (
     <AppErrorBoundary>
@@ -102,4 +108,6 @@ function RootLayout() {
   );
 }
 
-export default wrapRoot(RootLayout);
+// The separate CAP-4 storage-test build (own package id, own storage) shows
+// only the probe; every real build gets the app. See utils/cap4-probe.ts.
+export default isCap4Build() ? Cap4ProbeScreen : wrapRoot(RootLayout);

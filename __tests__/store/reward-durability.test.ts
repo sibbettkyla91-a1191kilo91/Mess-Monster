@@ -2354,7 +2354,10 @@ describe("C4 launch view and read signals", () => {
     const migrate = safeMigrate("mm-test", () => {
       throw new Error("boom");
     });
-    expect(migrate({ a: 1 }, 0)).toEqual({ a: 1 });
+    const state = { a: 1 };
+    const attempt = launchViews().noteLaunchReadStarted("mm-test");
+    launchViews().noteLaunchReadOutcome("mm-test", attempt, "parsed", 0, state);
+    expect(migrate(state, 0)).toEqual({ a: 1 });
     expect(launchViews().launchRecord("mm-test")).toMatchObject({
       migrated: true,
       migrationFellBack: true,
@@ -2524,6 +2527,47 @@ describe("C4: retirement ages are never guessed", () => {
     }
   });
 
+  it("C5 review: an unknown or inconsistent grant id never retires, whatever its claim time", () => {
+    const { oldEnoughToRetire: ok } = retention();
+    for (const id of [
+      "grant-unknown",
+      `p~1~${old}`, // a purchase id in a grant map
+      `f~1~${old}`,
+      `${old}:3:feed:x`,
+      `${old}:3:item`,
+      "2020-13-01:task",
+      "nilly:milestone:3",
+      "",
+    ]) {
+      expect([id, ok("grant", id, now, { grantHistoryAt: old })]).toEqual([
+        id,
+        false,
+      ]);
+    }
+    // A claim time before the earn its id records is not a real claim time.
+    const earned = now - 5 * DAY_MS;
+    expect(ok("grant", `g~1~${earned}`, now, { grantHistoryAt: old })).toBe(
+      false,
+    );
+    expect(
+      ok("grant", `2027-05-28:${TASK}`, now, { grantHistoryAt: old }),
+    ).toBe(false);
+    expect(
+      ok("grant", `g~1~${old - DAY_MS}`, now, { grantHistoryAt: old }),
+    ).toBe(true);
+  });
+
+  it("C5 review: a future-dated purchase or feed never retires through the sequence cap", () => {
+    const { oldEnoughToRetire: ok, RETENTION_SEQUENCE_CAP: M } = retention();
+    const future = now + DAY_MS;
+    expect(ok("purchase", `p~10~${future}`, now, { nextSeq: 10 + M })).toBe(
+      false,
+    );
+    expect(ok("feed", `f~10~${future}`, now, { nextSeq: 10 + M })).toBe(false);
+    expect(ok("purchase", `p~10~${now}`, now, { nextSeq: 10 + M })).toBe(true);
+    expect(ok("purchase", `p~10~${now}`, NaN, { nextSeq: 10 + M })).toBe(false);
+  });
+
   it("the sequence cap applies only to purchase and feed allocator ids", () => {
     const { oldEnoughToRetire: ok, RETENTION_SEQUENCE_CAP: M } = retention();
     const recent = now - DAY_MS;
@@ -2542,4 +2586,485 @@ describe("C4: retirement ages are never guessed", () => {
       false,
     );
   });
+});
+
+// ─── C5: retention writer (disabled; enabled here for tests only) ───────────
+
+describe("C5: launch views reject superseded reads", () => {
+  const merge = (p: object | undefined, c: object) => ({ ...c, ...p });
+
+  it("an older read's outcome, migrate and merge never fill the record", () => {
+    const lv = launchViews();
+    const capture = lv.captureLaunchView("mm-x", merge);
+    const older = { v: "older" };
+    const newer = { v: "newer" };
+    const a1 = lv.noteLaunchReadStarted("mm-x");
+    const a2 = lv.noteLaunchReadStarted("mm-x"); // a retry
+    lv.noteLaunchReadOutcome("mm-x", a2, "parsed", 1, newer);
+    lv.noteLaunchReadOutcome("mm-x", a1, "parsed", 0, older); // late, ignored
+    lv.noteLaunchMigration("mm-x", older, { v: "older-migrated" }, true);
+    capture(older, {}); // the older read's merge runs first
+    expect(lv.launchRecord("mm-x")).toMatchObject({
+      persistedVersion: 1,
+      migrated: false,
+      migrationFellBack: false,
+      view: undefined,
+    });
+    capture(newer, {});
+    expect(lv.launchRecord("mm-x").view).toEqual({ v: "newer" });
+    capture(older, {}); // and once more, late
+    expect(lv.launchRecord("mm-x").view).toEqual({ v: "newer" });
+  });
+
+  it("an older read answering first, after a retry started, is ignored", () => {
+    const lv = launchViews();
+    const capture = lv.captureLaunchView("mm-w", merge);
+    const older = { v: "older" };
+    const newer = { v: "newer" };
+    const a1 = lv.noteLaunchReadStarted("mm-w");
+    const a2 = lv.noteLaunchReadStarted("mm-w");
+    lv.noteLaunchReadOutcome("mm-w", a1, "parsed", 0, older); // stale, first
+    capture(older, {});
+    expect(lv.launchRecord("mm-w").view).toBeUndefined();
+    lv.noteLaunchReadOutcome("mm-w", a2, "parsed", 1, newer);
+    capture(newer, {});
+    expect(lv.launchRecord("mm-w")).toMatchObject({
+      persistedVersion: 1,
+      view: { v: "newer" },
+    });
+  });
+
+  it("a merge from before a retry is not captured for the retry", () => {
+    const lv = launchViews();
+    const capture = lv.captureLaunchView("mm-y", merge);
+    const first = { v: 1 };
+    const a1 = lv.noteLaunchReadStarted("mm-y");
+    lv.noteLaunchReadOutcome("mm-y", a1, "parsed", 1, first);
+    lv.noteLaunchReadStarted("mm-y"); // retried before the merge ran
+    capture(first, {});
+    expect(lv.launchRecord("mm-y").view).toBeUndefined();
+    expect(lv.launchRecord("mm-y").outcome).toBeUndefined();
+  });
+
+  it("a migrated read is matched through its migration", () => {
+    const lv = launchViews();
+    const capture = lv.captureLaunchView("mm-z", merge);
+    const raw = { v: 1 };
+    const migrated = { v: 2 };
+    const a = lv.noteLaunchReadStarted("mm-z");
+    lv.noteLaunchReadOutcome("mm-z", a, "parsed", 0, raw);
+    lv.noteLaunchMigration("mm-z", raw, migrated, false);
+    capture(raw, {}); // not what zustand merges after a migration
+    expect(lv.launchRecord("mm-z").view).toBeUndefined();
+    capture(migrated, {});
+    expect(lv.launchRecord("mm-z")).toMatchObject({
+      migrated: true,
+      view: { v: 2 },
+    });
+  });
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LATER = () => Date.now() + 31 * DAY_MS;
+
+/* eslint-disable @typescript-eslint/no-require-imports */
+const passModule = () => require("@/store/retention-pass");
+/* eslint-enable @typescript-eslint/no-require-imports */
+
+/** A cold start that also runs the pass (enabled for this test only). */
+async function launchWithPass(now = LATER()) {
+  const app = await launch();
+  passModule().enableRetentionPassForTests(true);
+  const result = passModule().runRetentionPass(now);
+  await settle();
+  return { app, result };
+}
+
+/** Everything a player can see, and no transaction left unfinished. */
+async function expectUnchanged(expected: Snap) {
+  const app = await launch();
+  foreground(app);
+  await settle();
+  expect(snap(app)).toEqual(expected);
+  expect(app.store.getState().unsettledPurchases).toEqual([]);
+  expect(app.store.getState().unsettledFeeds).toEqual([]);
+  expect(anomalyReports()).toEqual([]);
+}
+
+/** A grant, a food purchase and a feed, all settled. */
+async function playedSave(): Promise<{
+  app: App;
+  ids: Record<string, string>;
+}> {
+  const app = await freshInstall();
+  await earn(app);
+  expect(claimToday(app)).toBe(true);
+  await settle();
+  const food = await firstFood(app);
+  await firstFood(app);
+  expect(app.feeds.executeFeed(food.id, "nilly")).toBe(true);
+  await settle();
+  const grant = Object.keys(diskState("mm-tasks").appliedRewardGrants)[0];
+  const purchases = Object.keys(diskState("mm-player").appliedPurchases);
+  const feed = Object.keys(diskState("mm-store-owned").appliedFeeds)[0];
+  return { app, ids: { grant, purchase: purchases[0], feed } };
+}
+
+function receiptKeys(): string[] {
+  const out: string[] = [];
+  for (const [key, maps] of Object.entries({
+    "mm-tasks": ["appliedRewardGrants"],
+    "mm-player": ["appliedRewardGrants", "appliedPurchases"],
+    "mm-pet": ["appliedRewardGrants", "appliedPurchases", "appliedFeeds"],
+    "mm-store-owned": [
+      "appliedRewardGrants",
+      "appliedPurchases",
+      "appliedFeeds",
+    ],
+  })) {
+    for (const map of maps) {
+      for (const [id, value] of Object.entries(diskState(key)[map] ?? {})) {
+        out.push(
+          `${key}.${map}.${id}=${JSON.stringify(value) === JSON.stringify(STUB) ? "stub" : "orig"}`,
+        );
+      }
+    }
+  }
+  return out.sort();
+}
+
+describe("C5: the pass is off", () => {
+  it("ships disabled: no run, no subscription, no stub", async () => {
+    await playedSave();
+    const app = await launch();
+    expect(retention().RETENTION_PASS_ENABLED).toBe(false);
+    expect(passModule().runRetentionPass(LATER())).toMatchObject({
+      ran: false,
+      skipped: "disabled",
+    });
+    const unsubscribe = passModule().subscribeRetentionPass();
+    unsubscribe();
+    await settle();
+    expect(mockDisk.log.some(([, v]) => v.includes('"retired"'))).toBe(false);
+    void app;
+  });
+
+  it("the test switch refuses outside Jest", () => {
+    const env = process.env.NODE_ENV;
+    try {
+      (process.env as Record<string, string>).NODE_ENV = "production";
+      passModule().enableRetentionPassForTests(true);
+    } finally {
+      (process.env as Record<string, string>).NODE_ENV = env!;
+    }
+    expect(passModule().runRetentionPass(LATER()).skipped).toBe("disabled");
+  });
+});
+
+describe("C5: retire, then delete, with nothing lost or repeated", () => {
+  it("settled old receipts are retired on one launch and deleted on the next", async () => {
+    const { app, ids } = await playedSave();
+    const before = snap(app);
+    const { result: first } = await launchWithPass();
+    expect(first.ran).toBe(true);
+    expect(first.retired).toEqual({ grant: 1, purchase: 2, feed: 1 });
+    expect(diskState("mm-tasks").appliedRewardGrants[ids.grant]).toEqual(STUB);
+    expect(diskState("mm-player").appliedRewardGrants[ids.grant]).toEqual(STUB);
+    expect(diskState("mm-store-owned").appliedFeeds[ids.feed]).toEqual(STUB);
+    await expectUnchanged(before);
+
+    const { result: second } = await launchWithPass();
+    expect(second.deleted).toEqual({ grant: 1, purchase: 2, feed: 1 });
+    expect(
+      receiptKeys().filter(
+        (k) =>
+          k.includes(ids.grant) ||
+          k.includes(ids.feed) ||
+          k.includes(ids.purchase),
+      ),
+    ).toEqual([]);
+    await expectUnchanged(before);
+
+    const { result: third } = await launchWithPass();
+    expect(third.retired).toEqual({ grant: 0, purchase: 0, feed: 0 });
+    expect(third.deleted).toEqual({ grant: 0, purchase: 0, feed: 0 });
+    await expectUnchanged(before);
+  });
+
+  it("young receipts, and a clock moved back, retire nothing", async () => {
+    await playedSave();
+    const keys = receiptKeys();
+    const { result: now } = await launchWithPass(Date.now());
+    expect(now.retired).toEqual({ grant: 0, purchase: 0, feed: 0 });
+    const { result: past } = await launchWithPass(Date.now() - 400 * DAY_MS);
+    expect(past.retired).toEqual({ grant: 0, purchase: 0, feed: 0 });
+    expect(receiptKeys()).toEqual(keys);
+  });
+
+  it("runs once per cold start, and never on an unclean read or a migration", async () => {
+    await playedSave();
+    const saved = new Map(mockDisk.data);
+    const { app } = await launchWithPass();
+    expect(passModule().runRetentionPass(LATER()).skipped).toBe("already-ran");
+    void app;
+
+    restoreDisk(saved);
+    mockDisk.data.set("mm-store-owned", "{damaged");
+    expect((await launchWithPass()).result.skipped).toBe("read-not-clean");
+
+    restoreDisk(saved);
+    mockDisk.data.delete("mm-pet"); // absent is clean: nothing on disk
+    expect((await launchWithPass()).result.ran).toBe(true);
+
+    restoreDisk(saved);
+    const raw = JSON.parse(mockDisk.data.get("mm-player")!);
+    mockDisk.data.set("mm-player", JSON.stringify({ ...raw, version: 5 }));
+    const keys = receiptKeys();
+    expect((await launchWithPass()).result.skipped).toBe("migrated");
+    mockDisk.data.set("mm-player", JSON.stringify({ ...raw, version: 5 }));
+    expect(receiptKeys()).toEqual(keys);
+  });
+});
+
+describe("C5: what is never retired", () => {
+  it("a grant missing an unconditional receipt is quarantined and kept", async () => {
+    const { app, ids } = await playedSave();
+    const before = snap(app);
+    editDisk("mm-pet", (s) => {
+      delete s.appliedRewardGrants[ids.grant].cared;
+    });
+    const { result } = await launchWithPass();
+    expect(result.quarantined).toBe(1);
+    expect(result.retired.grant).toBe(0);
+    expect(diskState("mm-tasks").appliedRewardGrants[ids.grant]).not.toEqual(
+      STUB,
+    );
+    void before;
+  });
+
+  it("an id a claimable reward or an intent names is kept", async () => {
+    const { ids } = await playedSave();
+    const today = diskState("mm-tasks").dailyRollDate;
+    const legacy = `${today}:${TASK}`;
+    // A fully settled grant receipt under a legacy id that a pending
+    // reward still carries, and an intent naming the purchase.
+    for (const [key, value] of [
+      ["mm-tasks", { history: true, at: Date.now() - 40 * DAY_MS }],
+      ["mm-player", { points: true }],
+      ["mm-pet", { tracked: true, cared: true }],
+    ] as const) {
+      editDisk(key, (s) => {
+        s.appliedRewardGrants[legacy] = value;
+      });
+    }
+    editDisk("mm-tasks", (s) => {
+      s.pendingRewards = [legacyPending(legacy)];
+    });
+    const intent = JSON.parse(mockDisk.data.get("mm-player")!).state
+      .appliedPurchases[ids.purchase];
+    editDisk("mm-store-owned", (s) => {
+      s.unsettledPurchases = [
+        { id: ids.purchase, ...intent, autoConsume: false },
+      ];
+    });
+    await launchWithPass();
+    expect(diskState("mm-tasks").appliedRewardGrants[legacy]).not.toEqual(STUB);
+    expect(diskState("mm-player").appliedPurchases[ids.purchase]).not.toEqual(
+      STUB,
+    );
+  });
+
+  it("permanent-item purchases and milestone receipts are kept", async () => {
+    const app = await freshInstall();
+    app.player.setState({ totalPoints: 5000 });
+    await settle();
+    const permanent = app.items.STORE_ITEMS.find(
+      (i: { monster: string; unlock?: unknown; repeatable: boolean }) =>
+        i.monster === "nilly" && !i.unlock && !i.repeatable,
+    );
+    expect(app.purchases.executePaidShopPurchase(permanent)).toBe(true);
+    await settle();
+    const [id] = Object.keys(diskState("mm-player").appliedPurchases);
+    editDisk("mm-player", (s) => {
+      s.appliedRewardGrants["nilly:milestone:3"] = { points: true };
+    });
+    await launchWithPass();
+    await launchWithPass();
+    expect(diskState("mm-player").appliedPurchases[id]).toBeDefined();
+    expect(diskState("mm-player").appliedPurchases[id]).not.toEqual(STUB);
+    expect(
+      diskState("mm-player").appliedRewardGrants["nilly:milestone:3"],
+    ).toEqual({ points: true });
+  });
+});
+
+describe("C5: every transaction id format", () => {
+  it("retires by a certain age only, whatever the format", async () => {
+    const app = await freshInstall();
+    const food = app.items.STORE_ITEMS.find(
+      (i: { monster: string; unlock?: unknown }) =>
+        i.monster === "nilly" &&
+        !i.unlock &&
+        app.items.getItemType(i) === "food",
+    );
+    const old = Date.now() - 40 * DAY_MS;
+    const t36 = old.toString(36);
+    const grants = {
+      [`g~5~${old}`]: true,
+      [`ga~1~2020-01-05:${TASK}`]: true,
+      [`gp~2020-01-05:${TASK}~${t36}abcd1234`]: true,
+      [`2020-01-05:${TASK}`]: true,
+      ["2020-01-06:no-claim-time"]: false, // no `at`: age unknown
+      ["grant-unknown"]: false, // not a grant id format, even with `at`
+    };
+    for (const [id, aged] of Object.entries(grants)) {
+      editDisk("mm-tasks", (s) => {
+        s.appliedRewardGrants[id] =
+          aged || id === "grant-unknown"
+            ? { history: true, at: old }
+            : { history: true };
+      });
+      editDisk("mm-player", (s) => {
+        s.appliedRewardGrants[id] = { points: true };
+      });
+      editDisk("mm-pet", (s) => {
+        s.appliedRewardGrants[id] = { tracked: true, cared: true };
+      });
+    }
+    const purchases = {
+      [`p~6~${old}`]: true,
+      [`${old}:3:${food.id}`]: true,
+      [`p~7~${Date.now()}`]: false, // young
+      ["purchase-unknown"]: false,
+    };
+    for (const id of Object.keys(purchases)) {
+      editDisk("mm-store-owned", (s) => {
+        s.appliedPurchases[id] = { granted: true };
+      });
+      editDisk("mm-player", (s) => {
+        s.appliedPurchases[id] = {
+          charged: true,
+          itemId: food.id,
+          price: food.price,
+          autoConsume: false,
+          monsterId: "nilly",
+        };
+      });
+    }
+    const feeds = {
+      [`f~8~${old}`]: true,
+      [`${old}:4:feed:${food.id}`]: true,
+      [`${old}:5:feed:`]: true, // unknown item, settled
+      [`gp~2020-01-05:${TASK}~${t36}zz`]: false, // not a feed format
+      ["feed-unknown"]: false,
+    };
+    for (const id of Object.keys(feeds)) {
+      const unknownItem = id.endsWith(":feed:");
+      editDisk("mm-store-owned", (s) => {
+        s.appliedFeeds[id] = {
+          consumed: true,
+          itemId: unknownItem ? "" : food.id,
+          monsterId: "nilly",
+        };
+      });
+      if (!unknownItem) {
+        editDisk("mm-pet", (s) => {
+          s.appliedFeeds[id] = {
+            fed: true,
+            itemId: food.id,
+            monsterId: "nilly",
+          };
+        });
+      }
+    }
+    const before = snap(await launch());
+    await launchWithPass(Date.now());
+    const retiredNow = (key: string, map: string, id: string) =>
+      JSON.stringify(diskState(key)[map][id]) === JSON.stringify(STUB);
+    for (const [id, aged] of Object.entries(grants)) {
+      expect([id, retiredNow("mm-tasks", "appliedRewardGrants", id)]).toEqual([
+        id,
+        aged,
+      ]);
+    }
+    for (const [id, aged] of Object.entries(purchases)) {
+      expect([
+        id,
+        retiredNow("mm-store-owned", "appliedPurchases", id),
+      ]).toEqual([id, aged]);
+    }
+    for (const [id, aged] of Object.entries(feeds)) {
+      expect([id, retiredNow("mm-store-owned", "appliedFeeds", id)]).toEqual([
+        id,
+        aged,
+      ]);
+    }
+    await expectUnchanged(before);
+  });
+});
+
+describe("C5: independent write failures, interrupted passes and restarts", () => {
+  const SAVE_NAMES = ["mm-tasks", "mm-player", "mm-pet", "mm-store-owned"];
+  const subsets = Array.from({ length: 16 }, (_, m) =>
+    SAVE_NAMES.filter((_, i) => m & (1 << i)),
+  );
+
+  async function passWithFailures(failing: string[]) {
+    for (const k of failing) mockDisk.fail.add(k);
+    await launchWithPass();
+    mockDisk.fail.clear();
+  }
+
+  it.each(subsets.map((s) => [s.join("+") || "none", s]))(
+    "retire launch with %s failing: no loss, no repeat, converges",
+    async (_label, failing) => {
+      const { app } = await playedSave();
+      const before = snap(app);
+      await passWithFailures(failing as string[]);
+      await expectUnchanged(before);
+      await launchWithPass(); // finishes retiring (or starts deleting)
+      await expectUnchanged(before);
+      await launchWithPass();
+      await launchWithPass();
+      await expectUnchanged(before);
+      expect(receiptKeys().filter((k) => k.endsWith("=stub"))).toEqual([]);
+    },
+  );
+
+  it.each(subsets.map((s) => [s.join("+") || "none", s]))(
+    "retire with %s failing, then every failure mix on the next pass: no loss, no repeat, converges",
+    async (_label, firstFailing) => {
+      const { app } = await playedSave();
+      const before = snap(app);
+      const saved = new Map(mockDisk.data);
+      for (const secondFailing of subsets) {
+        restoreDisk(saved);
+        await passWithFailures(firstFailing as string[]);
+        await passWithFailures(secondFailing);
+        await expectUnchanged(before);
+        await launchWithPass();
+        await launchWithPass();
+        await expectUnchanged(before);
+        expect([
+          secondFailing,
+          receiptKeys().filter((k) => k.endsWith("=stub")),
+        ]).toEqual([secondFailing, []]);
+      }
+    },
+    60000,
+  );
+
+  it.each(subsets.map((s) => [s.join("+") || "none", s]))(
+    "delete launch with %s failing: no loss, no repeat, converges",
+    async (_label, failing) => {
+      const { app } = await playedSave();
+      const before = snap(app);
+      await launchWithPass(); // retire, cleanly
+      await passWithFailures(failing as string[]); // delete, interrupted
+      await expectUnchanged(before);
+      await launchWithPass();
+      await expectUnchanged(before);
+      expect(receiptKeys().filter((k) => k.endsWith("=stub"))).toEqual([]);
+    },
+  );
 });

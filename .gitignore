@@ -51,3 +51,6 @@ app-example
 
 # local Claude Code settings
 .claude/settings.local.json
+
+# CAP-4 storage-test results (scripts/cap4-android.ps1)
+/cap4-results

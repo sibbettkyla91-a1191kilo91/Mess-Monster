@@ -110,6 +110,11 @@ export function allocateTransactionId(
  * True once the sequence is past the largest safe integer: unlike saves not
  * yet read, this does not pass, and every new transaction is refused.
  */
+/** The next sequence number, once seeded and not exhausted; else null. */
+export function nextTransactionSeq(): number | null {
+  return transactionIdsAvailable() ? next : null;
+}
+
 export function transactionIdsExhausted(): boolean {
   return next !== null && !Number.isSafeInteger(next);
 }

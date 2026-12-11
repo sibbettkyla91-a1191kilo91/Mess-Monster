@@ -38,6 +38,11 @@ function storesHydrated(): boolean {
 
 let feedInFlight = false;
 
+/** True only inside a live executeFeed (retention pass precondition). */
+export function isFeedInFlight(): boolean {
+  return feedInFlight;
+}
+
 function applyOneFeed(feed: UnsettledFeed): void {
   const storeReceipt = useStoreStore.getState().appliedFeeds[feed.id];
   const petReceipt = usePetStore.getState().appliedFeeds[feed.id];
