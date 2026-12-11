@@ -1,3 +1,9 @@
+import {
+  DurableStore,
+  isAwaitingDurability,
+  retryDurableWrites,
+  settleWhenDurable,
+} from "./durable-intent";
 import { MONSTER_IDS, MonsterId, resolveMonsterId } from "./monster-id";
 import {
   Milestone,
@@ -28,7 +34,9 @@ import {
  *                                slice AND writes the intent, in one set().
  *   2. player.applyRewardGrantPoints(id)   — receipt on the player store.
  *   3. store.applyRewardGrantFreeItem(id)  — receipt on the store store.
- *   4. pet.clearUnsettledMilestone(id)     — drop the intent.
+ *   4. pet.clearUnsettledMilestone(id)     — drop the intent, but only once
+ *                                the player and shop saves holding 2–3 have
+ *                                really reached the phone (durable-intent.ts).
  *
  * A crash after 1 leaves the intent; recovery replays 2–4 and every receipt
  * makes the repeat a no-op. A crash before 1 leaves the level unclaimed and
@@ -46,19 +54,39 @@ function storesHydrated(): boolean {
   );
 }
 
+const PLAYER_SAVE: DurableStore = {
+  name: "mm-player",
+  rewrite: () => usePlayerStore.setState({}),
+};
+const SHOP_SAVE: DurableStore = {
+  name: "mm-store-owned",
+  rewrite: () => useStoreStore.setState({}),
+};
+
+function milestoneKey(id: string): string {
+  return `milestone:${id}`;
+}
+
 function payOut(intent: UnsettledMilestone, milestone: Milestone): void {
+  const stores: DurableStore[] = [];
   if (milestone.points) {
     usePlayerStore
       .getState()
       .applyRewardGrantPoints(intent.id, milestone.points);
+    stores.push(PLAYER_SAVE);
   }
   const itemId = milestone.itemId?.[intent.monster];
   if (itemId) {
     useStoreStore
       .getState()
       .applyRewardGrantFreeItem(intent.id, itemId, intent.monster);
+    stores.push(SHOP_SAVE);
   }
-  usePetStore.getState().clearUnsettledMilestone(intent.id);
+  // The intent and the claimed-level barrier both live on pet. Unlock-only
+  // milestones wrote nothing elsewhere, so they drop at once, as before.
+  settleWhenDurable(milestoneKey(intent.id), stores, () =>
+    usePetStore.getState().clearUnsettledMilestone(intent.id),
+  );
 }
 
 /**
@@ -107,6 +135,8 @@ export function recoverUnsettledMilestones(): void {
   assignLegacyInventoryToSelectedMonster();
   const pending = [...(usePetStore.getState().unsettledMilestones ?? [])];
   for (const intent of pending) {
+    // Applied this session and waiting for its saves; retried below.
+    if (isAwaitingDurability(milestoneKey(intent.id))) continue;
     const milestone = milestoneForLevel(intent.level);
     if (!milestone) {
       // A level that no longer has a milestone owes nothing; drop the intent
@@ -117,6 +147,7 @@ export function recoverUnsettledMilestones(): void {
     payOut(intent, milestone);
   }
   for (const monster of MONSTER_IDS) settleMilestonesFor(monster);
+  retryDurableWrites();
 }
 
 export function subscribeUnsettledMilestoneRecovery(): () => void {

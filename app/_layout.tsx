@@ -14,9 +14,15 @@ import { useColorScheme } from "@/hooks/use-color-scheme";
 import { usePetStore } from "@/store/use-pet-store";
 import { useTasksStore } from "@/store/use-tasks-store";
 import { subscribeUnsettledFeedRecovery } from "@/store/recover-unsettled-feeds";
-import { subscribeUnsettledGrantRecovery } from "@/store/recover-unsettled-grants";
+import {
+  recoverUnsettledGrants,
+  subscribeUnsettledGrantRecovery,
+} from "@/store/recover-unsettled-grants";
 import { subscribeUnsettledPurchaseRecovery } from "@/store/recover-unsettled-purchases";
-import { subscribeUnsettledMilestoneRecovery } from "@/store/progression-milestones";
+import {
+  recoverUnsettledMilestones,
+  subscribeUnsettledMilestoneRecovery,
+} from "@/store/progression-milestones";
 import {
   initSessionWelcome,
   noteReturnFromLastSession,
@@ -65,6 +71,11 @@ function RootLayout() {
       if (useTasksStore.persist.hasHydrated()) {
         useTasksStore.getState().refreshDailyRoll();
       }
+      // A reward whose save failed earlier keeps its intent until that save
+      // lands (C1). Coming back is a natural moment to try again; both are
+      // no-ops until their stores have hydrated, and when nothing is owed.
+      recoverUnsettledGrants();
+      recoverUnsettledMilestones();
     });
     return () => sub.remove();
   }, []);

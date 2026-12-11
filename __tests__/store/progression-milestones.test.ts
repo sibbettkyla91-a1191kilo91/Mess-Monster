@@ -80,7 +80,7 @@ describe("settleMilestonesFor", () => {
     expect(usePlayerStore.getState().totalPoints).toBe(100);
   });
 
-  it("pays a points milestone once and marks it claimed on that monster", () => {
+  it("pays a points milestone once and marks it claimed on that monster", async () => {
     seedPet(xpForLevel(POINTS_MILESTONE.level));
     const newly = settleMilestonesFor("nilly");
     expect(newly).toContain(POINTS_MILESTONE.level);
@@ -92,7 +92,9 @@ describe("settleMilestonesFor", () => {
       ),
     );
     expect(pet.byMonster.luna.claimedMilestones).toEqual([]);
-    expect(pet.unsettledMilestones).toEqual([]);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
+    expect(usePetStore.getState().unsettledMilestones).toEqual([]);
     const paid = MILESTONES.filter(
       (m) => m.level <= POINTS_MILESTONE.level && m.points,
     ).reduce((sum, m) => sum + (m.points ?? 0), 0);
@@ -157,7 +159,7 @@ describe("settleMilestonesFor", () => {
 });
 
 describe("crash recovery", () => {
-  it("finishes a payout whose intent survived but whose receipts did not", () => {
+  it("finishes a payout whose intent survived but whose receipts did not", async () => {
     seedPet(xpForLevel(POINTS_MILESTONE.level));
     // Simulate: claimed-mark + intent written, app died before the payout.
     const id = milestoneGrantId("nilly", POINTS_MILESTONE.level);
@@ -180,6 +182,8 @@ describe("crash recovery", () => {
     expect(usePlayerStore.getState().totalPoints).toBe(
       100 + POINTS_MILESTONE.points!,
     );
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(usePetStore.getState().unsettledMilestones).toEqual([]);
 
     // Foreground replay / second cold start: no double pay.
@@ -190,7 +194,7 @@ describe("crash recovery", () => {
     );
   });
 
-  it("a payout whose receipt landed but whose intent did not clear is a no-op", () => {
+  it("a payout whose receipt landed but whose intent did not clear is a no-op", async () => {
     const id = milestoneGrantId("nilly", POINTS_MILESTONE.level);
     seedPet(xpForLevel(POINTS_MILESTONE.level));
     usePlayerStore.setState({
@@ -215,6 +219,8 @@ describe("crash recovery", () => {
     expect(usePlayerStore.getState().totalPoints).toBe(
       100 + POINTS_MILESTONE.points!,
     );
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(usePetStore.getState().unsettledMilestones).toEqual([]);
   });
 

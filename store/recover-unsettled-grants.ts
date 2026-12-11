@@ -1,4 +1,10 @@
 import { localDayString } from "@/utils/local-day";
+import {
+  DurableStore,
+  isAwaitingDurability,
+  retryDurableWrites,
+  settleWhenDurable,
+} from "./durable-intent";
 import { settleMilestonesForSelected } from "./progression-milestones";
 import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
 import { usePlayerStore } from "./use-player-store";
@@ -9,6 +15,23 @@ import {
 import { UnsettledRewardGrant, useTasksStore } from "./use-tasks-store";
 
 const STREAK_MILESTONE_BONUS = 50;
+
+const PLAYER_SAVE: DurableStore = {
+  name: "mm-player",
+  rewrite: () => usePlayerStore.setState({}),
+};
+const PET_SAVE: DurableStore = {
+  name: "mm-pet",
+  rewrite: () => usePetStore.setState({}),
+};
+const SHOP_SAVE: DurableStore = {
+  name: "mm-store-owned",
+  rewrite: () => useStoreStore.setState({}),
+};
+
+function grantKey(id: string): string {
+  return `grant:${id}`;
+}
 
 function storesHydrated(): boolean {
   return (
@@ -79,8 +102,16 @@ function applyOneGrant(grant: UnsettledRewardGrant): void {
       .getState()
       .applyRewardGrantFreeItem(grant.id, grant.rewardInfo.freeItemId);
   }
-  // 8. drop the intent once every effect has a durable receipt
-  useTasksStore.getState().clearUnsettledGrant(grant.id);
+  // 8. drop the intent only once every store holding one of its effects has
+  //    really saved them (C1). Points, activity and the streak bonus live on
+  //    player; tracking, care and the streak milestone on pet; the gift on
+  //    the shop. History is in the tasks store itself, in the same snapshot
+  //    as the intent, so it needs no wait.
+  const stores = [PLAYER_SAVE, PET_SAVE];
+  if (grant.rewardInfo.freeItemId) stores.push(SHOP_SAVE);
+  settleWhenDurable(grantKey(grant.id), stores, () =>
+    useTasksStore.getState().clearUnsettledGrant(grant.id),
+  );
   // 9. progression: the tracked points above may have crossed a level. The
   //    milestone payout has its own intent + receipts (see
   //    progression-milestones.ts), so it is not part of this grant's
@@ -100,8 +131,12 @@ export function recoverUnsettledGrants(): void {
   assignLegacyInventoryToSelectedMonster();
   const grants = useTasksStore.getState().unsettledGrants;
   for (const grant of grants) {
+    // Already applied this session and waiting for its saves: applying again
+    // would be a no-op at best. Its stuck saves are retried below instead.
+    if (isAwaitingDurability(grantKey(grant.id))) continue;
     applyOneGrant(grant);
   }
+  retryDurableWrites();
 }
 
 /**

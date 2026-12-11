@@ -111,7 +111,7 @@ beforeEach(async () => {
 });
 
 describe("claiming a task", () => {
-  it("grants points, per-monster XP and the rolled gift into that monster's bag", () => {
+  it("grants points, per-monster XP and the rolled gift into that monster's bag", async () => {
     seedReadyTask({
       basePoints: 20,
       pointsMultiplier: 1.5,
@@ -130,6 +130,8 @@ describe("claiming a task", () => {
     expect(shop.byMonster.nilly.owned[GIFT.id].quantity).toBe(1);
     expect(shop.byMonster.nilly.owned[GIFT.id].item).toEqual(GIFT);
     expect(shop.byMonster.luna.owned).toEqual({});
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
     expect(useTasksStore.getState().unsettledGrants).toEqual([]);
   });
 
@@ -171,7 +173,7 @@ describe("claiming a task", () => {
 });
 
 describe("level-up through the pipeline", () => {
-  it("crossing a milestone level pays it once, via the grant's XP write", () => {
+  it("crossing a milestone level pays it once, via the grant's XP write", async () => {
     const target = xpForLevel(POINTS_MILESTONE.level);
     resetStores(target - 10);
     // Any earlier milestones are already claimed in this save.
@@ -201,7 +203,9 @@ describe("level-up through the pipeline", () => {
     expect(pet.byMonster.nilly.claimedMilestones).toContain(
       POINTS_MILESTONE.level,
     );
-    expect(pet.unsettledMilestones).toEqual([]);
+    // C1: the intent is dropped once the effect saves have landed.
+    await flushHydration();
+    expect(usePetStore.getState().unsettledMilestones).toEqual([]);
     // Task points + milestone bonus, each once.
     expect(usePlayerStore.getState().totalPoints).toBe(
       100 + 20 + POINTS_MILESTONE.points!,

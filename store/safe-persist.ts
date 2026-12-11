@@ -31,6 +31,11 @@ import type { PersistStorage, StorageValue } from "zustand/middleware";
 import { reportError } from "@/utils/crash-reporting";
 
 import { beginSaveRead, canWriteSave, settleSaveRead } from "./persist-health";
+import {
+  noteSaveReadStarted,
+  noteWriteIssued,
+  noteWriteSettled,
+} from "./save-ledger";
 
 const SOURCE = "persist";
 
@@ -92,6 +97,9 @@ export class SaveReadError extends Error {
 export function createSafeStorage<S>(): PersistStorage<S> {
   return {
     getItem: async (name) => {
+      // Memory is about to be replaced by what is on disk: no earlier
+      // snapshot may acknowledge a change for this save any more.
+      noteSaveReadStarted(name);
       const attempt = beginSaveRead(name);
       let raw: string | null;
       try {
@@ -128,15 +136,29 @@ export function createSafeStorage<S>(): PersistStorage<S> {
       return null;
     },
     setItem: async (name, value) => {
-      if (!canWriteSave(name)) return;
+      // Numbered synchronously, in set() order, before the first await; the
+      // ledger (save-ledger.ts) uses it to tell an intent when its effects
+      // have really reached the phone.
+      const seq = noteWriteIssued(name);
+      if (!canWriteSave(name)) {
+        noteWriteSettled(name, seq, "skipped");
+        return;
+      }
       try {
         await AsyncStorage.setItem(name, JSON.stringify(value));
       } catch (error) {
+        noteWriteSettled(name, seq, "failed");
         report(error, { name, phase: "write" });
+        return;
       }
+      noteWriteSettled(name, seq, "ok");
     },
     removeItem: async (name) => {
       if (!canWriteSave(name)) return;
+      // Nothing in the app removes a save today (zustand only does it from
+      // persist.clearStorage). If something ever does, no earlier snapshot
+      // can vouch for the save any more: cancel waits, like a new read.
+      noteSaveReadStarted(name);
       try {
         await AsyncStorage.removeItem(name);
       } catch (error) {
