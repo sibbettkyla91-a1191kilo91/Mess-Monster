@@ -30,6 +30,11 @@ import type { PersistStorage, StorageValue } from "zustand/middleware";
 
 import { reportError } from "@/utils/crash-reporting";
 
+import {
+  noteLaunchMigration,
+  noteLaunchReadOutcome,
+  noteLaunchReadStarted,
+} from "./launch-view";
 import { beginSaveRead, canWriteSave, settleSaveRead } from "./persist-health";
 import {
   noteSaveReadStarted,
@@ -100,6 +105,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
       // Memory is about to be replaced by what is on disk: no earlier
       // snapshot may acknowledge a change for this save any more.
       noteSaveReadStarted(name);
+      noteLaunchReadStarted(name);
       const attempt = beginSaveRead(name);
       let raw: string | null;
       try {
@@ -110,6 +116,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         throw new SaveReadError(name, error);
       }
       if (raw == null) {
+        noteLaunchReadOutcome(name, "absent");
         settleSaveRead(name, attempt, "ready");
         return null;
       }
@@ -118,6 +125,11 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         if (!isRecord(parsed) || !("state" in parsed)) {
           throw new Error("persisted value is not a { state, version } record");
         }
+        noteLaunchReadOutcome(
+          name,
+          "parsed",
+          typeof parsed.version === "number" ? parsed.version : undefined,
+        );
         settleSaveRead(name, attempt, "ready");
         return parsed as StorageValue<S>;
       } catch (error) {
@@ -132,6 +144,7 @@ export function createSafeStorage<S>(): PersistStorage<S> {
         settleSaveRead(name, attempt, "failed");
         throw new SaveReadError(name, backupError);
       }
+      noteLaunchReadOutcome(name, "reset-corrupt");
       settleSaveRead(name, attempt, "ready");
       return null;
     },
@@ -179,8 +192,11 @@ export function safeMigrate(
 ): (persistedState: any, version: number) => any {
   return (persistedState, version) => {
     try {
-      return migrate(persistedState, version);
+      const migrated = migrate(persistedState, version);
+      noteLaunchMigration(name, false);
+      return migrated;
     } catch (error) {
+      noteLaunchMigration(name, true);
       report(error, { name, phase: "migrate", version });
       return persistedState;
     }
@@ -247,6 +263,11 @@ export function oneOfOrNull<T extends string>(
   allowed: readonly T[],
 ): T | null {
   return (allowed as readonly unknown[]).includes(value) ? (value as T) : null;
+}
+
+/** A receipt retention replaced with `{ retired: true }` (C5 writer). */
+export function isRetiredStub(receipt: unknown): boolean {
+  return isRecord(receipt) && receipt.retired === true;
 }
 
 /** Keep only entries whose value is a plain object. */

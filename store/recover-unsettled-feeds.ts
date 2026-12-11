@@ -6,6 +6,10 @@ import {
   useStoreStore,
 } from "./use-store-store";
 import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
+import {
+  hasRetiredFeedStub,
+  reportRetentionAnomaly,
+} from "./receipt-retention";
 import { allocateTransactionId } from "./transaction-id";
 import { usePlayerStore } from "./use-player-store";
 import { useTasksStore } from "./use-tasks-store";
@@ -71,6 +75,12 @@ function feedsToRecover(): UnsettledFeed[] {
   const out: UnsettledFeed[] = [];
   for (const id of ids) {
     const intent = unsettledById.get(id);
+    // Retired (receipt retention): settled. An intent naming it is an
+    // anomaly: kept, never applied, reported.
+    if (hasRetiredFeedStub(id)) {
+      if (intent) reportRetentionAnomaly("feed", id);
+      continue;
+    }
     const storeReceipt = store.appliedFeeds?.[id];
     const petReceipt = pet.appliedFeeds?.[id];
     const itemId = intent?.itemId || storeReceipt?.itemId || petReceipt?.itemId;
@@ -160,6 +170,11 @@ export function subscribeUnsettledFeedRecovery(): () => void {
     recoverUnsettledFeeds();
   };
 
+  // Every save storesHydrated() waits for, tasks included: whichever
+  // finishes last must trigger the pass.
+  if (!useTasksStore.persist.hasHydrated()) {
+    unsubs.push(useTasksStore.persist.onFinishHydration(onReady));
+  }
   if (!useStoreStore.persist.hasHydrated()) {
     unsubs.push(useStoreStore.persist.onFinishHydration(onReady));
   }

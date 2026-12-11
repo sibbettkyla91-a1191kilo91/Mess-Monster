@@ -1,3 +1,4 @@
+import { captureLaunchView } from "./launch-view";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { RewardOutcome } from "@/constants/task-timers";
@@ -11,6 +12,7 @@ import {
   finiteNumberOr,
   guardHydrationStep,
   isRecord,
+  isRetiredStub,
   oneOf,
   recordOfRecords,
   recordOr,
@@ -116,7 +118,11 @@ export interface UnsettledRewardGrant {
 }
 
 export type TasksGrantReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   history?: true;
+  /** When the claim settled (ms); written since C4, absent on older saves. */
+  at?: number;
 };
 
 interface TasksState {
@@ -284,7 +290,11 @@ export function adoptLegacySources(
   const pendingRewards = [...s.pendingRewards];
   const taskProgress = { ...s.taskProgress };
   for (const [x, sources] of groups) {
-    const traced = !!s.appliedRewardGrants[x]?.history || intentIds.has(x);
+    // A retired stub is a trace too (receipt retention): X was claimed.
+    const traced =
+      !!s.appliedRewardGrants[x]?.history ||
+      isRetiredStub(s.appliedRewardGrants[x]) ||
+      intentIds.has(x);
     let k = 0;
     sources.forEach((src, i) => {
       let id = x;
@@ -667,7 +677,13 @@ export const useTasksStore = create<TasksState>()(
             tasks: [task, ...s.tasks],
             appliedRewardGrants: {
               ...s.appliedRewardGrants,
-              [grant.id]: { ...s.appliedRewardGrants[grant.id], history: true },
+              // `at`: when the claim settled, so retention can age a grant
+              // by its claim rather than its earn (an id records the earn).
+              [grant.id]: {
+                ...s.appliedRewardGrants[grant.id],
+                history: true,
+                at: grant.claimedAt,
+              },
             },
           };
         });
@@ -682,7 +698,7 @@ export const useTasksStore = create<TasksState>()(
       name: "mm-tasks",
       storage: createSafeStorage(),
       version: 3,
-      merge: mergeTasksState,
+      merge: captureLaunchView("mm-tasks", mergeTasksState),
       // v0 → v1: per-task progress is now persisted; older state just starts
       // with an empty progress map.
       // v1 → v2: uncollected rewards carry across rollovers; older state
