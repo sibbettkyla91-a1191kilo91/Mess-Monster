@@ -1,3 +1,4 @@
+import { captureLaunchView } from "./launch-view";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -45,15 +46,21 @@ export type UnsettledFeed = {
 };
 
 export type StorePurchaseReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   granted?: true;
   consumed?: true;
 };
 
 export type StoreGrantReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   freeItem?: true;
 };
 
 export type StoreFeedReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   consumed?: true;
   itemId?: string;
   monsterId?: MonsterId;
@@ -684,7 +691,7 @@ export const useStoreStore = create<StoreStore>()(
       version: 4,
       migrate: safeMigrate("mm-store-owned", migrateStoreState),
       partialize: partializeStore,
-      merge: mergeStoreState,
+      merge: captureLaunchView("mm-store-owned", mergeStoreState),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
         const after = () =>

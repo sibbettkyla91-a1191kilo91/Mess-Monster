@@ -4,6 +4,10 @@ import {
   retryDurableWrites,
   settleWhenDurable,
 } from "./durable-intent";
+import {
+  hasRetiredGrantStub,
+  reportRetentionAnomaly,
+} from "./receipt-retention";
 import { MONSTER_IDS, MonsterId, resolveMonsterId } from "./monster-id";
 import {
   Milestone,
@@ -110,6 +114,13 @@ export function settleMilestonesFor(monster: MonsterId): number[] {
       level: milestone.level,
     };
     if (!usePetStore.getState().reserveMilestone(intent)) continue;
+    // Milestones are never retired; a stub for this id is an anomaly. The
+    // reservation (intent + claimed barrier) stays, nothing is paid, and
+    // it is reported, as recovery does for a surviving intent.
+    if (hasRetiredGrantStub(intent.id)) {
+      reportRetentionAnomaly("milestone", intent.id);
+      continue;
+    }
     newlyClaimed.push(milestone.level);
     payOut(intent, milestone);
   }
@@ -137,6 +148,12 @@ export function recoverUnsettledMilestones(): void {
   for (const intent of pending) {
     // Applied this session and waiting for its saves; retried below.
     if (isAwaitingDurability(milestoneKey(intent.id))) continue;
+    // Milestones are never retired; an intent alongside a stub is an
+    // anomaly: kept, never applied, reported.
+    if (hasRetiredGrantStub(intent.id)) {
+      reportRetentionAnomaly("milestone", intent.id);
+      continue;
+    }
     const milestone = milestoneForLevel(intent.level);
     if (!milestone) {
       // A level that no longer has a milestone owes nothing; drop the intent

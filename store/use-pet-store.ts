@@ -1,3 +1,4 @@
+import { captureLaunchView } from "./launch-view";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { rescheduleDailyNudges } from "@/utils/daily-nudge";
@@ -362,16 +363,22 @@ function determineAdultVariant(
 }
 
 export type PetGrantReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   tracked?: true;
   cared?: true;
   streakMilestone?: number;
 };
 
 export type PetPurchaseReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   cared?: true;
 };
 
 export type PetFeedReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   fed?: true;
   itemId?: string;
   monsterId: MonsterId;
@@ -834,7 +841,7 @@ export const usePetStore = create<PetStore>()(
       migrate: safeMigrate("mm-pet", migratePetState),
       storage: createSafeStorage(),
       partialize: partializePet,
-      merge: mergePetState,
+      merge: captureLaunchView("mm-pet", mergePetState),
       // PERFORMANCE: Defer decay application to next tick instead of blocking hydration.
       // This unblocks the initial render and defers heavy computation to after the UI is ready.
       onRehydrateStorage: () => (state) => {

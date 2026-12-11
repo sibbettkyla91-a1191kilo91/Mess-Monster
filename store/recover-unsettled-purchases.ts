@@ -6,6 +6,11 @@ import {
   UnsettledPurchase,
   useStoreStore,
 } from "./use-store-store";
+import {
+  hasRetiredPurchaseStub,
+  isRetiredStub,
+  reportRetentionAnomaly,
+} from "./receipt-retention";
 import { allocateTransactionId } from "./transaction-id";
 import { usePlayerStore } from "./use-player-store";
 import { useTasksStore } from "./use-tasks-store";
@@ -69,13 +74,33 @@ function purchasesToRecover(): UnsettledPurchase[] {
   const player = usePlayerStore.getState();
   const byId = new Map<string, UnsettledPurchase>();
 
+  const byIntent = new Set(
+    (store.unsettledPurchases ?? []).map((purchase) => purchase.id),
+  );
   for (const purchase of store.unsettledPurchases ?? []) {
+    // An intent naming a retired id (receipt retention) is an anomaly:
+    // kept, never applied, reported.
+    if (hasRetiredPurchaseStub(purchase.id)) {
+      reportRetentionAnomaly("purchase", purchase.id);
+      continue;
+    }
     byId.set(purchase.id, purchase);
   }
 
   for (const [id, receipt] of Object.entries(player.appliedPurchases ?? {})) {
-    if (!receipt.charged) continue;
-    const granted = !!store.appliedPurchases[id]?.granted;
+    // A retired player stub never generates a purchase (it has no charge).
+    if (!receipt.charged || isRetiredStub(receipt)) continue;
+    // Nor does a charge whose id is retired on any other side: the id is
+    // settled. This also keeps an anomalous intent skipped above from
+    // being rebuilt here from its player receipt.
+    if (hasRetiredPurchaseStub(id)) {
+      if (byIntent.has(id)) reportRetentionAnomaly("purchase", id);
+      continue;
+    }
+    // A retired store stub counts as granted.
+    const granted =
+      !!store.appliedPurchases[id]?.granted ||
+      isRetiredStub(store.appliedPurchases[id]);
     if (granted) continue;
     if (byId.has(id)) continue;
     byId.set(id, {
@@ -169,6 +194,11 @@ export function subscribeUnsettledPurchaseRecovery(): () => void {
     recoverUnsettledPurchases();
   };
 
+  // Every save storesHydrated() waits for, tasks included: whichever
+  // finishes last must trigger the pass.
+  if (!useTasksStore.persist.hasHydrated()) {
+    unsubs.push(useTasksStore.persist.onFinishHydration(onReady));
+  }
   if (!useStoreStore.persist.hasHydrated()) {
     unsubs.push(useStoreStore.persist.onFinishHydration(onReady));
   }

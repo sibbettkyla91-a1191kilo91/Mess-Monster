@@ -1,3 +1,4 @@
+import { captureLaunchView } from "./launch-view";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -190,12 +191,16 @@ interface PlayerStore extends PlayerProfile {
 }
 
 export type PlayerGrantReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   points?: true;
   activity?: true;
   streak?: true;
 };
 
 export type PlayerPurchaseReceipt = {
+  /** A compact retired stub (receipt retention, C5); see receipt-retention.ts. */
+  retired?: true;
   charged?: true;
   itemId: string;
   price: number;
@@ -400,7 +405,7 @@ export const usePlayerStore = create<PlayerStore>()(
       version: 6,
       migrate: safeMigrate("mm-player", migratePlayerState),
       storage: createSafeStorage(),
-      merge: mergePlayerState,
+      merge: captureLaunchView("mm-player", mergePlayerState),
     },
   ),
 );

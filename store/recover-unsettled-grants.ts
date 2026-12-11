@@ -6,6 +6,10 @@ import {
   settleWhenDurable,
 } from "./durable-intent";
 import { settleMilestonesForSelected } from "./progression-milestones";
+import {
+  hasRetiredGrantStub,
+  reportRetentionAnomaly,
+} from "./receipt-retention";
 import { assignLegacyPetToSelectedMonster, usePetStore } from "./use-pet-store";
 import { usePlayerStore } from "./use-player-store";
 import {
@@ -134,6 +138,12 @@ export function recoverUnsettledGrants(): void {
     // Already applied this session and waiting for its saves: applying again
     // would be a no-op at best. Its stuck saves are retried below instead.
     if (isAwaitingDurability(grantKey(grant.id))) continue;
+    // An intent naming a retired id (receipt retention) is an anomaly:
+    // kept, never applied, reported.
+    if (hasRetiredGrantStub(grant.id)) {
+      reportRetentionAnomaly("grant", grant.id);
+      continue;
+    }
     applyOneGrant(grant);
   }
   retryDurableWrites();
