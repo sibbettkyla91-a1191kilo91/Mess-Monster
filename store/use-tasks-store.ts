@@ -17,6 +17,10 @@ import {
   safeMigrate,
   stringOr,
 } from "./safe-persist";
+import {
+  allocateTransactionId,
+  transactionIdsAvailable,
+} from "./transaction-id";
 import { CleaningTask, TaskCategory } from "./types";
 
 function todayStr(): string {
@@ -48,6 +52,19 @@ export interface TaskProgress {
     freeItemId?: string;
     /** Rolled outcome for photo tasks — drives the celebration modal at claim */
     outcome?: RewardOutcome;
+    /**
+     * Transaction id fixed when the reward was earned (`g~seq~ms`), or the
+     * adopted id of a legacy reward. Carried unchanged through rollover,
+     * claim, restart and recovery (C2).
+     */
+    earnId?: string;
+    /**
+     * Earned while the allocator could not issue an id (saves not all read
+     * yet, or the sequence exhausted). Its earnId was still fixed at earn
+     * time (see fallbackEarnId) and never changes; the flag only holds the
+     * claim back until transactions are available again. Nothing is lost.
+     */
+    idPending?: true;
   };
 }
 
@@ -59,7 +76,10 @@ export interface TaskProgress {
  * "did I collect a reward" stay independent pieces of state.
  */
 export interface PendingReward {
-  /** Unique per earn: `${earnedDate}:${taskId}` */
+  /**
+   * The earn's transaction id (`g~seq~ms`). Rewards carried before C2 keep
+   * their legacy `${earnedDate}:${taskId}` or an adopted `ga~k~…` id.
+   */
   id: string;
   taskId: string;
   label: string;
@@ -78,7 +98,7 @@ export interface PendingReward {
  * the grant. Receipts for each effect live on the store that owns the effect.
  */
 export interface UnsettledRewardGrant {
-  /** Same uniqueness as PendingReward.id: `${earnedDate}:${taskId}` */
+  /** The source's id: PendingReward.id, or today's rewardInfo.earnId. */
   id: string;
   taskId: string;
   label: string;
@@ -121,6 +141,8 @@ interface TasksState {
   removeTask: (id: string) => void;
   clearHistory: () => void;
   refreshDailyRoll: () => void;
+  /** Give legacy reward sources their final ids (see adoptLegacySources). */
+  adoptLegacyRewardSources: () => void;
   setTaskProgress: (taskId: string, progress: TaskProgress) => void;
   /** Atomically reserve a ready reward for collection. Points are awarded by the caller. */
   claimTaskReward: (taskId: string) => TaskProgress | null;
@@ -138,6 +160,153 @@ function lookupTask(
     s.dailyRoll.find((t) => t.id === taskId) ??
     PRESET_TASKS.find((t) => t.id === taskId)
   );
+}
+
+/** The reward info as a claim records it: id fixed, no longer pending. */
+function claimedInfo(
+  info: NonNullable<TaskProgress["rewardInfo"]>,
+): NonNullable<TaskProgress["rewardInfo"]> {
+  const { idPending: _pending, ...rest } = info;
+  void _pending;
+  return rest;
+}
+
+/** The id a reward_ready entry of today's roll is claimed under. */
+function todayRewardId(
+  s: Pick<TasksState, "dailyRollDate">,
+  taskId: string,
+  progress: TaskProgress,
+): string {
+  return progress.rewardInfo?.earnId ?? `${s.dailyRollDate}:${taskId}`;
+}
+
+type AdoptionInput = Pick<
+  TasksState,
+  | "dailyRollDate"
+  | "pendingRewards"
+  | "taskProgress"
+  | "unsettledGrants"
+  | "appliedRewardGrants"
+>;
+
+/**
+ * Legacy adoption (C2). A legacy reward source is a pending reward whose id
+ * has no `~`, or a reward_ready entry of today's roll with no earnId; its
+ * legacy id X is `${date}:${taskId}`. Sources sharing X are taken in a fixed
+ * order (pending list order, then today's entries by taskId):
+ *
+ * - if X already has a history receipt or an intent in this store, X belongs
+ *   to an earlier, different earn (P2-5), so every source gets `ga~k~X`;
+ * - otherwise the first source keeps X (any receipts under X can only be a
+ *   partial claim of that same earn, so only missing effects apply), and
+ *   the rest get `ga~k~X`.
+ *
+ * k is the smallest value whose id is not already used in this store.
+ * Everything is derived from the tasks state alone, so re-running over the
+ * same snapshot (e.g. after the write carrying the adoption failed) gives
+ * the same ids: one earn can never acquire two usable ids. Returns null
+ * when there is nothing to adopt.
+ */
+/** Every reward id this tasks state already uses. */
+function usedRewardIds(
+  s: Pick<
+    TasksState,
+    | "pendingRewards"
+    | "taskProgress"
+    | "unsettledGrants"
+    | "appliedRewardGrants"
+  >,
+): Set<string> {
+  const used = new Set<string>([
+    ...s.pendingRewards.map((r) => r.id),
+    ...s.unsettledGrants.map((g) => g.id),
+    ...Object.keys(s.appliedRewardGrants),
+  ]);
+  for (const p of Object.values(s.taskProgress)) {
+    if (p.rewardInfo?.earnId) used.add(p.rewardInfo.earnId);
+  }
+  return used;
+}
+
+/**
+ * An earn's id when the allocator cannot issue one:
+ * `gp~${rollDate}:${taskId}~${time}${random}`, unused in this tasks state.
+ * It is written in the same set() that makes the reward claimable, so it
+ * exists on disk exactly when the earn does, and is carried unchanged
+ * through rollover, claim, failed writes, restart, hydration and clock
+ * changes: one earn, one id, for its whole life. (Math.random is not a
+ * CSPRNG; it only needs to keep ids of different earns apart, which the
+ * time, roll date, task and the unused check already mostly do.)
+ */
+function fallbackEarnId(
+  s: Pick<
+    TasksState,
+    | "dailyRollDate"
+    | "pendingRewards"
+    | "taskProgress"
+    | "unsettledGrants"
+    | "appliedRewardGrants"
+  >,
+  taskId: string,
+): string {
+  const used = usedRewardIds(s);
+  for (;;) {
+    const id = `gp~${s.dailyRollDate}:${taskId}~${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    if (!used.has(id)) return id;
+  }
+}
+
+export function adoptLegacySources(
+  s: AdoptionInput,
+): Pick<TasksState, "pendingRewards" | "taskProgress"> | null {
+  type Source =
+    { kind: "pending"; index: number } | { kind: "today"; taskId: string };
+  const groups = new Map<string, Source[]>();
+  const add = (x: string, src: Source) => {
+    const list = groups.get(x);
+    if (list) list.push(src);
+    else groups.set(x, [src]);
+  };
+  s.pendingRewards.forEach((r, index) => {
+    if (!r.id.includes("~")) add(r.id, { kind: "pending", index });
+  });
+  for (const taskId of Object.keys(s.taskProgress).sort()) {
+    const p = s.taskProgress[taskId];
+    if (p.state !== "reward_ready" || !p.rewardInfo) continue;
+    if (typeof p.rewardInfo.earnId === "string") continue;
+    add(`${s.dailyRollDate}:${taskId}`, { kind: "today", taskId });
+  }
+  if (groups.size === 0) return null;
+
+  const used = usedRewardIds(s);
+  const intentIds = new Set(s.unsettledGrants.map((g) => g.id));
+
+  const pendingRewards = [...s.pendingRewards];
+  const taskProgress = { ...s.taskProgress };
+  for (const [x, sources] of groups) {
+    const traced = !!s.appliedRewardGrants[x]?.history || intentIds.has(x);
+    let k = 0;
+    sources.forEach((src, i) => {
+      let id = x;
+      if (i > 0 || traced) {
+        do {
+          k += 1;
+          id = `ga~${k}~${x}`;
+        } while (used.has(id));
+        used.add(id);
+      }
+      if (src.kind === "pending") {
+        pendingRewards[src.index] = { ...pendingRewards[src.index], id };
+      } else {
+        const p = taskProgress[src.taskId];
+        taskProgress[src.taskId] = {
+          ...p,
+          rewardInfo: { ...p.rewardInfo!, earnId: id },
+        };
+      }
+    });
+  }
+  return { pendingRewards, taskProgress };
 }
 
 export function migrateTasksState(persistedState: any): any {
@@ -191,6 +360,13 @@ function pickRewardInfo(source: unknown): TaskProgress["rewardInfo"] {
     basePoints: finiteNumberOr(source.basePoints, finalPoints),
     pointsMultiplier: finiteNumberOr(source.pointsMultiplier, 1),
     finalPoints,
+    earnId: typeof source.earnId === "string" ? source.earnId : undefined,
+    // A pending flag without an id (never written by a released build) is
+    // dropped; the entry is then a legacy source and adopted.
+    idPending:
+      source.idPending === true && typeof source.earnId === "string"
+        ? true
+        : undefined,
   };
 }
 
@@ -307,8 +483,11 @@ export const useTasksStore = create<TasksState>()(
 
       refreshDailyRoll: () => {
         const today = todayStr();
+        if (get().dailyRollDate === today) return;
+        // Legacy sources get their final ids under the roll date they were
+        // earned on, before rollover moves them into the pending queue.
+        get().adoptLegacyRewardSources();
         const s = get();
-        if (s.dailyRollDate === today) return;
 
         // Zero-shame rule: a reward that was earned but not tapped before the
         // day rolled over must not vanish. Harvest reward_ready entries into
@@ -334,7 +513,8 @@ export const useTasksStore = create<TasksState>()(
           if (progress.state !== "reward_ready" || !progress.rewardInfo)
             continue;
           carried.push({
-            id: `${s.dailyRollDate}:${taskId}`,
+            // The earn's own id, unchanged (adoption gave legacy ones theirs).
+            id: todayRewardId(s, taskId, progress),
             taskId,
             label: task.label,
             category: task.category,
@@ -359,21 +539,74 @@ export const useTasksStore = create<TasksState>()(
         });
       },
 
+      adoptLegacyRewardSources: () => {
+        const adopted = adoptLegacySources(get());
+        if (adopted) set(adopted);
+      },
+
       setTaskProgress: (taskId, progress) =>
-        set((s) => ({
-          taskProgress: { ...s.taskProgress, [taskId]: progress },
-        })),
+        set((s) => {
+          let next = progress;
+          // The earn: fix the reward's transaction id in the same set() that
+          // makes it claimable. A reward already earned keeps its id.
+          if (
+            progress.state === "reward_ready" &&
+            progress.rewardInfo &&
+            !progress.rewardInfo.earnId
+          ) {
+            const prev = s.taskProgress[taskId];
+            const kept =
+              prev?.state === "reward_ready" ? prev.rewardInfo : undefined;
+            const allocated = kept?.earnId
+              ? undefined
+              : allocateTransactionId("g");
+            // No allocator id (saves not all read, or the sequence
+            // exhausted): never a legacy id. Fix a fallback id now and hold
+            // the claim until transactions are available.
+            const earnId =
+              kept?.earnId ?? allocated ?? fallbackEarnId(s, taskId);
+            const idPending = kept?.earnId
+              ? kept.idPending
+              : allocated
+                ? undefined
+                : true;
+            next = {
+              ...progress,
+              rewardInfo: {
+                ...progress.rewardInfo,
+                earnId,
+                ...(idPending ? { idPending } : {}),
+              },
+            };
+          }
+          return { taskProgress: { ...s.taskProgress, [taskId]: next } };
+        }),
 
       claimTaskReward: (taskId) => {
+        if (!get().taskProgress[taskId]?.rewardInfo?.earnId) {
+          get().adoptLegacyRewardSources();
+        }
         const s = get();
-        const progress = s.taskProgress[taskId];
+        let progress = s.taskProgress[taskId];
+        if (
+          progress?.state === "reward_ready" &&
+          progress.rewardInfo?.idPending
+        ) {
+          // Its id is already fixed; only the claim waits until
+          // transactions are available (the reward stays ready).
+          if (!transactionIdsAvailable()) return null;
+          progress = {
+            ...progress,
+            rewardInfo: claimedInfo(progress.rewardInfo),
+          };
+        }
         if (progress?.state !== "reward_ready" || !progress.rewardInfo) {
           return null;
         }
         const task = lookupTask(s, taskId);
         if (!task) return null;
         const grant: UnsettledRewardGrant = {
-          id: `${s.dailyRollDate}:${taskId}`,
+          id: todayRewardId(s, taskId, progress),
           taskId,
           label: task.label,
           category: task.category,
@@ -398,6 +631,9 @@ export const useTasksStore = create<TasksState>()(
         const s = get();
         const reward = s.pendingRewards.find((r) => r.id === id);
         if (!reward) return null;
+        if (reward.rewardInfo.idPending && !transactionIdsAvailable()) {
+          return null; // held until transactions are available; kept
+        }
         const grant: UnsettledRewardGrant = {
           id: reward.id,
           taskId: reward.taskId,
@@ -406,7 +642,7 @@ export const useTasksStore = create<TasksState>()(
           pointValue: reward.pointValue,
           earnedDate: reward.earnedDate,
           hasPhoto: reward.hasPhoto,
-          rewardInfo: reward.rewardInfo,
+          rewardInfo: claimedInfo(reward.rewardInfo),
           claimedAt: Date.now(),
           countsTowardActivity: false,
         };
@@ -458,7 +694,11 @@ export const useTasksStore = create<TasksState>()(
       // moved past the stored roll date (e.g. app left open overnight).
       onRehydrateStorage: () => (state) => {
         if (!state) return;
-        guardHydrationStep("mm-tasks", () => state.refreshDailyRoll());
+        // Adoption first: rollover and recovery must see final ids.
+        guardHydrationStep("mm-tasks", () => {
+          state.adoptLegacyRewardSources();
+          state.refreshDailyRoll();
+        });
       },
     },
   ),

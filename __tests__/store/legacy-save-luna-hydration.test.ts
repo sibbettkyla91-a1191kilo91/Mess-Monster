@@ -44,6 +44,8 @@ function coldStart() {
   const { usePetStore } = require("@/store/use-pet-store");
   const { useStoreStore } = require("@/store/use-store-store");
   const { executeFeed } = require("@/store/recover-unsettled-feeds");
+  // Feeds take a transaction id, which needs every save read (C2).
+  require("@/store/use-tasks-store");
   const { localDayString } = require("@/utils/local-day");
   const { LEGACY_ITEMS } = require("../fixtures/legacy-catalog");
   return {
@@ -223,6 +225,7 @@ describe("a pre-per-monster save whose player chose Luna", () => {
     await resolveKey("mm-pet", LEGACY_PET_SAVE);
     await resolveKey("mm-player", legacyPlayerSave(stores.today));
     await resolveKey("mm-store-owned", legacyStoreSave(stores.item));
+    await resolveKey("mm-tasks", JSON.stringify({ state: {}, version: 3 }));
     expectLunaOwnsEverything(stores);
 
     expect(stores.executeFeed("food-cookie")).toBe(true);

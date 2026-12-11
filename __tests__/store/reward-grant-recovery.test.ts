@@ -117,7 +117,9 @@ describe("reservation durability", () => {
 
     const claimed = useTasksStore.getState().claimTaskReward(TASK.id);
 
-    expect(claimed?.rewardInfo).toEqual(rewardInfo);
+    // Seeded without an id: adopted under its legacy id before the claim (C2).
+    const legacyId = `${useTasksStore.getState().dailyRollDate}:${TASK.id}`;
+    expect(claimed?.rewardInfo).toEqual({ ...rewardInfo, earnId: legacyId });
     const s = useTasksStore.getState();
     expect(s.taskProgress[TASK.id].state).toBe("claimed");
     expect(s.unsettledGrants).toHaveLength(1);
