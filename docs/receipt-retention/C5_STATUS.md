@@ -21,7 +21,7 @@ implementation follows v1 §6.2 as amended by v2 §4.
 |---|---|---|
 | 1 | Supply the original V1 design and its retirement and deletion proof for comparison | **Supplied** here: V1 §6–§7, with the v2 changes in §4.3 |
 | 2 | Verify mixed original, retired and deleted receipt states under independent write failures | **Verified in tests**, awaiting review: see "Evidence" |
-| 3 | Verify Android AsyncStorage capacity behaviour (CAP-4) | **Open: needs a physical Android device** |
+| 3 | Verify Android AsyncStorage capacity behaviour (CAP-4) | **Open: needs a physical Android device.** An automated, isolated procedure is ready: [CAP4_PROCEDURE.md](CAP4_PROCEDURE.md) |
 | 4 | No iOS durability claim without evidence | **Held**: no iOS claim is made. iOS is untested. |
 | 5 | Verify C4 reader compatibility with all C5-generated save states | **Verified in tests**, awaiting review |
 | 6 | Clarify backward compatibility, including C6 | **Clarified** below, awaiting review |
@@ -62,8 +62,11 @@ review of all eight.
   - legacy grant, purchase and feed formats;
   - unknown ids, which are never retired.
 
-  Grants age only by their recorded claim time (`at`). A grant without `at`
-  is never retired by age.
+  Grants age only by their recorded claim time (`at`), and only when the id
+  is a known grant format whose earn time is not after `at` (a day of slack
+  for dated ids). A grant without `at`, or with an unknown or inconsistent
+  id, is never retired, however old `at` is. Purchase and feed ids with a
+  time in the future never retire, by age or by the sequence cap.
 - **Preconditions:** the pass runs once per cold start, and only when all of
   these hold:
   - every save was read cleanly (`parsed` or `absent`), with no migration,
@@ -85,14 +88,23 @@ review of all eight.
 
 ## Backward compatibility (item 6)
 
-- **This build, flag off:** same save format as C4, and safe in either
-  direction with any earlier build.
+- **This build, flag off:** writes the same save format as C4. Builds from
+  C4 onwards read its saves.
+- **Downgrades are not supported.** No claim is made for opening a save from
+  this build, or from any later one, in an earlier build. Saves already
+  carry formats that pre-C4 builds were never verified against: C2
+  transaction ids (`g|p|f~seq~ms`, `ga~`, `gp~`), C1/C2 intent fields, and
+  the C4 claim time `at`. The supported directions are fresh installs and
+  upgrades. Google Play blocks downgrades and `expo-updates` is not
+  installed, so a downgrade can only happen through a dev or test install.
+  Before installing an older build over a newer save, clear the app's data.
 - **After activation:** saves may hold `{ retired: true }` stubs and lack
   deleted receipts.
   - Builds from C4 onwards read them safely: any stub means "settled", and an
     intent alongside a stub is kept and reported, never applied.
   - Builds before C4 must never open such a save. They could replay partly
-    deleted feeds and purchases.
+    deleted feeds and purchases. (Downgrades are unsupported anyway; see
+    above.)
   - Google Play blocks downgrades, and `expo-updates` is not installed, so
     this matters only for dev and test installs.
   - Every later build must keep the C4 reader rules for as long as any save
@@ -119,13 +131,10 @@ None of these were restored before retention either (V2 addendum §7a).
 
 ## Physical-device testing still required (owner)
 
-1. **CAP-4, Android capacity:** on a physical Android phone with a large
-   save, observe:
-   - write behaviour near the 2 MiB row and 6 MiB database limits;
-   - that a failing save does not corrupt others;
-   - that shrinking writes recover space.
-
-   Needed before activation.
+1. **CAP-4, Android capacity:** connect an Android phone by USB and run
+   `scripts\cap4-android.ps1` (see [CAP4_PROCEDURE.md](CAP4_PROCEDURE.md)).
+   It uses a separate test app and never touches real saves. Needed before
+   activation.
 2. **Android acceptance, after activation only:** in a dev build with the
    flag on, complete a feed, a food purchase and a claim. Then cold-start
    twice with the clock set 31 days ahead, and confirm that nothing a player

@@ -2527,6 +2527,47 @@ describe("C4: retirement ages are never guessed", () => {
     }
   });
 
+  it("C5 review: an unknown or inconsistent grant id never retires, whatever its claim time", () => {
+    const { oldEnoughToRetire: ok } = retention();
+    for (const id of [
+      "grant-unknown",
+      `p~1~${old}`, // a purchase id in a grant map
+      `f~1~${old}`,
+      `${old}:3:feed:x`,
+      `${old}:3:item`,
+      "2020-13-01:task",
+      "nilly:milestone:3",
+      "",
+    ]) {
+      expect([id, ok("grant", id, now, { grantHistoryAt: old })]).toEqual([
+        id,
+        false,
+      ]);
+    }
+    // A claim time before the earn its id records is not a real claim time.
+    const earned = now - 5 * DAY_MS;
+    expect(ok("grant", `g~1~${earned}`, now, { grantHistoryAt: old })).toBe(
+      false,
+    );
+    expect(
+      ok("grant", `2027-05-28:${TASK}`, now, { grantHistoryAt: old }),
+    ).toBe(false);
+    expect(
+      ok("grant", `g~1~${old - DAY_MS}`, now, { grantHistoryAt: old }),
+    ).toBe(true);
+  });
+
+  it("C5 review: a future-dated purchase or feed never retires through the sequence cap", () => {
+    const { oldEnoughToRetire: ok, RETENTION_SEQUENCE_CAP: M } = retention();
+    const future = now + DAY_MS;
+    expect(ok("purchase", `p~10~${future}`, now, { nextSeq: 10 + M })).toBe(
+      false,
+    );
+    expect(ok("feed", `f~10~${future}`, now, { nextSeq: 10 + M })).toBe(false);
+    expect(ok("purchase", `p~10~${now}`, now, { nextSeq: 10 + M })).toBe(true);
+    expect(ok("purchase", `p~10~${now}`, NaN, { nextSeq: 10 + M })).toBe(false);
+  });
+
   it("the sequence cap applies only to purchase and feed allocator ids", () => {
     const { oldEnoughToRetire: ok, RETENTION_SEQUENCE_CAP: M } = retention();
     const recent = now - DAY_MS;
@@ -2874,12 +2915,14 @@ describe("C5: every transaction id format", () => {
       [`gp~2020-01-05:${TASK}~${t36}abcd1234`]: true,
       [`2020-01-05:${TASK}`]: true,
       ["2020-01-06:no-claim-time"]: false, // no `at`: age unknown
+      ["grant-unknown"]: false, // not a grant id format, even with `at`
     };
     for (const [id, aged] of Object.entries(grants)) {
       editDisk("mm-tasks", (s) => {
-        s.appliedRewardGrants[id] = aged
-          ? { history: true, at: old }
-          : { history: true };
+        s.appliedRewardGrants[id] =
+          aged || id === "grant-unknown"
+            ? { history: true, at: old }
+            : { history: true };
       });
       editDisk("mm-player", (s) => {
         s.appliedRewardGrants[id] = { points: true };

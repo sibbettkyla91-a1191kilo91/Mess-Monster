@@ -197,6 +197,29 @@ export function parseTransactionId(id: string): ParsedTransactionId | null {
   return date ? { format: "legacy-grant", date } : null;
 }
 
+function dayStartMs(date: string): number {
+  const [y, mo, d] = date.split("-").map(Number);
+  return Date.UTC(y, mo - 1, d) - 24 * 60 * 60 * 1000; // time-zone slack
+}
+
+/** The earliest moment a grant id's earn can have happened; null if not a grant id. */
+function grantEarliestEarnMs(
+  parsed: ParsedTransactionId | null,
+): number | null {
+  if (!parsed) return null;
+  switch (parsed.format) {
+    case "sequence":
+      return parsed.kind === "g" ? parsed.timeMs : null;
+    case "fallback":
+      return parsed.timeMs ?? dayStartMs(parsed.date);
+    case "adopted":
+    case "legacy-grant":
+      return dayStartMs(parsed.date);
+    default:
+      return null;
+  }
+}
+
 /**
  * When the transaction was settled, if that is known for certain.
  *
@@ -212,12 +235,18 @@ export function settledAtMs(
   id: string,
   grantHistoryAt?: unknown,
 ): number | null {
+  const parsed = parseTransactionId(id);
   if (family === "grant") {
-    return typeof grantHistoryAt === "number" && plausibleMs(grantHistoryAt)
+    // Only a known grant id format, and a claim time that cannot precede
+    // the earn its id records (a day of time-zone slack for dated ids).
+    if (typeof grantHistoryAt !== "number" || !plausibleMs(grantHistoryAt)) {
+      return null;
+    }
+    const earliest = grantEarliestEarnMs(parsed);
+    return earliest !== null && grantHistoryAt >= earliest
       ? grantHistoryAt
       : null;
   }
-  const parsed = parseTransactionId(id);
   if (!parsed) return null;
   if (parsed.format === "sequence") {
     return parsed.kind === (family === "purchase" ? "p" : "f")
@@ -264,6 +293,9 @@ export function oldEnoughToRetire(
   return (
     parsed?.format === "sequence" &&
     parsed.kind === (family === "purchase" ? "p" : "f") &&
+    // A future-dated id (clock moved back since) never retires by sequence.
+    Number.isFinite(now) &&
+    parsed.timeMs <= now &&
     typeof next === "number" &&
     Number.isSafeInteger(next) &&
     next > parsed.seq &&
