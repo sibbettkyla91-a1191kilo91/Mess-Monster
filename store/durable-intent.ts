@@ -66,6 +66,9 @@ export function settleWhenDurable(
       inFlight.delete(key);
       if (result === "durable") drop();
     },
+    // The ledger may issue one fresh snapshot of a store whose overlapping
+    // older write could have landed last (C1-R01).
+    Object.fromEntries(stores.map((s) => [s.name, s.rewrite])),
   );
   entry.targets = wait.targets;
 }

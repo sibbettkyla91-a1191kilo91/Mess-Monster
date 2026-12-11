@@ -3,7 +3,8 @@
  * once the snapshot that really contains its effects has reached the phone.
  *
  * These drive the ledger directly, write by write, so ordering, overlap,
- * late answers and resets can be arranged exactly.
+ * late answers and resets can be arranged exactly. Answer order is never
+ * taken as the order writes were applied (C1-R01, package 16).
  */
 import {
   DurableResult,
@@ -26,9 +27,9 @@ async function flush() {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 }
 
-function track(names: string[]) {
+function track(names: string[], rewriters: Record<string, () => void> = {}) {
   const seen: DurableResult[] = [];
-  const wait = whenDurable(names, (r) => seen.push(r));
+  const wait = whenDurable(names, (r) => seen.push(r), rewriters);
   return { seen, wait };
 }
 
@@ -89,11 +90,17 @@ describe("one save", () => {
     const s = save();
     const old = noteWriteIssued(s); // stale snapshot, no change
     const w = noteWriteIssued(s); // the change
-    const { seen } = track([s]);
+    const { seen, wait } = track([s]);
     noteWriteSettled(s, w, "ok"); // newer finishes first
     await flush();
     expect(seen).toEqual([]);
-    noteWriteSettled(s, old, "ok"); // older answers late
+    // CORRECTED (C1-R01): the older write succeeding may have been applied
+    // after the newer one. It proves nothing; a fresh snapshot is needed.
+    noteWriteSettled(s, old, "ok");
+    await flush();
+    expect(seen).toEqual([]);
+    expect(needsRewrite(wait.targets[0])).toBe(true);
+    noteWriteSettled(s, noteWriteIssued(s), "ok"); // the fresh snapshot
     expect(seen).toEqual(["durable"]);
   });
 
@@ -240,5 +247,116 @@ describe("several saves and several waits", () => {
     noteWriteSettled(s, w, "ok");
     noteWriteSettled(s, w, "failed"); // a second answer for the same write
     expect(seen).toEqual(["durable"]);
+  });
+});
+
+describe("C1-R01: an older write that succeeds may have been applied last", () => {
+  it("R0: W1 (100, no receipt) answers ok after W2 (120 + receipt): never durable while disk could be 100", async () => {
+    const s = save();
+    const w1 = noteWriteIssued(s); // 100 points, no receipt
+    const w2 = noteWriteIssued(s); // 120 points + receipt
+    const { seen, wait } = track([s]);
+    noteWriteSettled(s, w2, "ok"); // W2 reaches disk
+    await flush();
+    expect(seen).toEqual([]);
+    noteWriteSettled(s, w1, "ok"); // W1 may overwrite it
+    await flush();
+    expect(seen).toEqual([]);
+    expect(needsRewrite(wait.targets[0])).toBe(true);
+  });
+
+  it("issues one fresh snapshot when the save goes quiet, and that snapshot proves it", async () => {
+    const s = save();
+    const w1 = noteWriteIssued(s);
+    const w2 = noteWriteIssued(s);
+    let fresh = 0;
+    const { seen } = track([s], {
+      [s]: () => {
+        fresh += 1;
+      },
+    });
+    noteWriteSettled(s, w2, "ok");
+    expect(fresh).toBe(0); // w1 still in flight: not quiet yet
+    noteWriteSettled(s, w1, "ok");
+    expect(fresh).toBe(1);
+    const f = noteWriteIssued(s); // what the rewriter would issue
+    noteWriteSettled(s, f, "ok");
+    expect(seen).toEqual(["durable"]);
+  });
+
+  it("coalesces: several waits on the same save share one fresh snapshot", async () => {
+    const s = save();
+    const w1 = noteWriteIssued(s);
+    const w2 = noteWriteIssued(s);
+    let fresh = 0;
+    const rewrite = {
+      [s]: () => {
+        fresh += 1;
+      },
+    };
+    const a = track([s], rewrite);
+    const b = track([s], rewrite);
+    noteWriteSettled(s, w2, "ok");
+    noteWriteSettled(s, w1, "ok");
+    expect(fresh).toBe(1);
+    noteWriteSettled(s, noteWriteIssued(s), "ok");
+    expect(a.seen).toEqual(["durable"]);
+    expect(b.seen).toEqual(["durable"]);
+  });
+
+  it("at most one automatic fresh snapshot per wait; none after a plain failure", async () => {
+    const s = save();
+    const w1 = noteWriteIssued(s);
+    const w2 = noteWriteIssued(s);
+    let fresh = 0;
+    const { seen } = track([s], {
+      [s]: () => {
+        fresh += 1;
+      },
+    });
+    noteWriteSettled(s, w2, "ok");
+    noteWriteSettled(s, w1, "ok");
+    expect(fresh).toBe(1);
+    noteWriteSettled(s, noteWriteIssued(s), "failed"); // the fresh one fails
+    expect(fresh).toBe(1); // no second automatic attempt
+    expect(seen).toEqual([]);
+
+    const t = save();
+    const only = noteWriteIssued(t);
+    let freshT = 0;
+    track([t], {
+      [t]: () => {
+        freshT += 1;
+      },
+    });
+    noteWriteSettled(t, only, "failed"); // plain failure: recovery passes retry
+    expect(freshT).toBe(0);
+  });
+
+  it("a write from before a re-read that succeeds cannot let a post-read snapshot prove the save", async () => {
+    const s = save();
+    const old = noteWriteIssued(s); // pre-read snapshot, may lack the change
+    noteSaveReadStarted(s);
+    const w = noteWriteIssued(s); // post-read change
+    const { seen, wait } = track([s]);
+    noteWriteSettled(s, w, "ok");
+    noteWriteSettled(s, old, "ok"); // could have landed after w
+    await flush();
+    expect(seen).toEqual([]);
+    expect(needsRewrite(wait.targets[0])).toBe(true);
+  });
+
+  it("a skipped write never triggers a fresh snapshot", async () => {
+    const s = save();
+    const w = noteWriteIssued(s);
+    let fresh = 0;
+    track([s], {
+      [s]: () => {
+        fresh += 1;
+      },
+    });
+    noteWriteSettled(s, w, "skipped");
+    await flush();
+    expect(fresh).toBe(0);
   });
 });

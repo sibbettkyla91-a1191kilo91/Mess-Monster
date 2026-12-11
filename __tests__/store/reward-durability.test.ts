@@ -15,10 +15,18 @@
  * (jest.resetModules) and runs exactly the recovery passes app/_layout.tsx
  * runs on a cold start.
  *
+ *   - `applyOnIssue`  — with `hold`, data reaches disk at issue and only the
+ *                   answer is held (late answer, no physical overwrite);
  * DUR-1..DUR-9 are the review package's C1 matrix (14-…/V2 addendum §8);
- * the V2-01, V2-02 and V2-04 blocks are the reviewer's additional findings.
+ * the V2-01, V2-02 and V2-04 blocks are the reviewer's additional findings;
+ * R1–R7 and P1–P5 cover C1-R01 (an older write applied after a newer one)
+ * and the cost and bounds of the fresh-snapshot fix (package 16).
  */
 type Held = {
+  /** Settled by the test (landed, rejected or answered). */
+  done?: boolean;
+  /** Already reached disk at issue (applyOnIssue). */
+  applied?: boolean;
   key: string;
   value: string;
   resolve: () => void;
@@ -30,6 +38,8 @@ type Disk = {
   fail: Set<string>;
   failNext: Map<string, number>;
   hold: boolean;
+  /** With hold: data reaches disk at issue; only the answer is held. */
+  applyOnIssue: boolean;
   held: Held[];
 };
 const mockDisk: Disk = {
@@ -38,6 +48,7 @@ const mockDisk: Disk = {
   fail: new Set(),
   failNext: new Map(),
   hold: false,
+  applyOnIssue: false,
   held: [],
 };
 
@@ -46,8 +57,10 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
   setItem: jest.fn((k: string, v: string) => {
     mockDisk.log.push([k, v]);
     if (mockDisk.hold) {
+      const applied = mockDisk.applyOnIssue;
+      if (applied) mockDisk.data.set(k, v);
       return new Promise<void>((resolve, reject) => {
-        mockDisk.held.push({ key: k, value: v, resolve, reject });
+        mockDisk.held.push({ key: k, value: v, resolve, reject, applied });
       });
     }
     const n = mockDisk.failNext.get(k) ?? 0;
@@ -167,6 +180,7 @@ function resetDisk() {
   mockDisk.fail.clear();
   mockDisk.failNext.clear();
   mockDisk.hold = false;
+  mockDisk.applyOnIssue = false;
   mockDisk.held.length = 0;
 }
 
@@ -702,9 +716,10 @@ describe("V2-02: acknowledgement ordering", () => {
     const olderIdx = mockDisk.held.length - 1;
     claimToday(app);
     await settle();
+    const firstBatchEnd = mockDisk.held.length;
     // Land everything except that older player write; every player write
     // the reward made is rejected.
-    mockDisk.held.forEach((h, i) => {
+    mockDisk.held.slice(0, firstBatchEnd).forEach((h, i) => {
       if (i === olderIdx) return;
       if (h.key === "mm-player") return h.reject(new Error("simulated"));
       mockDisk.data.set(h.key, h.value);
@@ -718,7 +733,15 @@ describe("V2-02: acknowledgement ordering", () => {
     await settle();
     expect(snap(app).intents).toBe(1);
     mockDisk.hold = false;
+    // Writes issued after the first batch (e.g. a fresh snapshot) are still
+    // held: answer them (land them) rather than dropping them unanswered,
+    // which would model a phone that never replies.
+    for (const h of mockDisk.held.splice(firstBatchEnd)) {
+      mockDisk.data.set(h.key, h.value);
+      h.resolve();
+    }
     mockDisk.held.length = 0;
+    await settle();
     foreground(app); // re-save player
     await settle();
     expect(snap(app).intents).toBe(0);
@@ -953,5 +976,338 @@ describe("V2-04: retry scheduling", () => {
     await settle();
     expectNothingWaiting(app);
     expectGrantOnce(before, snap(await launch()));
+  });
+});
+
+// ─── C1-R01: physical order vs answer order (package 16) ────────────────────
+
+/** The write physically reaches the disk now, and answers success. */
+function land(i: number) {
+  const h = mockDisk.held[i];
+  if (h.done) throw new Error(`write ${i} already settled`);
+  h.done = true;
+  mockDisk.data.set(h.key, h.value);
+  h.resolve();
+}
+function reject(i: number) {
+  mockDisk.held[i].done = true;
+  mockDisk.held[i].reject(new Error("simulated"));
+}
+/** Answer success only (the data already reached disk at issue). */
+function ack(i: number) {
+  mockDisk.held[i].done = true;
+  mockDisk.held[i].resolve();
+}
+/**
+ * Stop holding; land every write still held, in issue order, except the
+ * indices in `except` (they stay held for the test to settle later).
+ * Writes issued from now on land immediately.
+ */
+async function releaseAll(except: number[] = []) {
+  mockDisk.hold = false;
+  mockDisk.applyOnIssue = false;
+  for (let i = 0; i < mockDisk.held.length; i++) {
+    const h = mockDisk.held[i];
+    if (h.done || except.includes(i)) continue;
+    h.done = true;
+    if (!h.applied) mockDisk.data.set(h.key, h.value);
+    h.resolve();
+  }
+  await settle();
+}
+/** Indices of held writes issued at or after `from`, excluding `except`. */
+function heldSince(from: number, except: number[] = []): number[] {
+  const out: number[] = [];
+  for (let i = from; i < mockDisk.held.length; i++) {
+    if (!except.includes(i) && !mockDisk.held[i].done) out.push(i);
+  }
+  return out;
+}
+
+describe("C1-R01: an older write applied after a newer one", () => {
+  it("R1: older player write succeeds LAST and overwrites the reward snapshot", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    app.player.setState({}); // W_old: 500 points, no receipt
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    for (const i of heldSince(0, [old])) land(i); // newer snapshots land first
+    await settle();
+    expect(snap(app).intents).toBe(1); // the older write is still in flight
+    land(old); // the stale snapshot lands last and reports success
+    await settle();
+    // The disk now holds the stale snapshot: the intent must stay, and one
+    // fresh player snapshot is issued instead.
+    expect(diskState("mm-player").totalPoints).toBe(before.totalPoints);
+    expect(snap(app).intents).toBe(1);
+    await releaseAll(); // the fresh snapshot (and then the clear) land
+    expect(snap(app).intents).toBe(0);
+    expectGrantOnce(before, snap(await launch()));
+  });
+
+  it("R2: older write REJECTS after the newer success", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    app.player.setState({});
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    for (const i of heldSince(0, [old])) land(i);
+    await settle();
+    reject(old);
+    await settle();
+    await releaseAll();
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+
+  it("R3: older answer arrives late, but the disk applied it in order (no overwrite)", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    mockDisk.applyOnIssue = true; // physical order = issue order
+    app.player.setState({});
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    for (const i of heldSince(0, [old])) ack(i); // newer answers first
+    await settle();
+    ack(old); // older answer late
+    await settle();
+    await releaseAll();
+    expect(snap(app).intents).toBe(0); // the intent still clears this session
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+
+  it("R4: several targets at once (two grants + milestone) with a stale player overwrite", async () => {
+    const app = await freshInstall();
+    const ms = app.progression.MILESTONES.find(
+      (m: { points?: number }) => m.points,
+    );
+    const target = app.progression.xpForLevel(ms.level);
+    const pet = app.pet.getState();
+    app.pet.setState({
+      byMonster: {
+        ...pet.byMonster,
+        nilly: {
+          ...pet.byMonster.nilly,
+          totalPointsEarned: target - 30,
+          claimedMilestones: app.progression.MILESTONES.filter(
+            (m: { level: number }) =>
+              app.progression.xpForLevel(m.level) <= target - 30,
+          ).map((m: { level: number }) => m.level),
+        },
+      },
+    });
+    await earn(app);
+    await earn(app, TASK2);
+    const before = snap(app);
+    mockDisk.hold = true;
+    app.player.setState({});
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    claimToday(app, TASK2);
+    await settle();
+    const expected = snap(app).totalPoints;
+    for (const i of heldSince(0, [old])) land(i);
+    await settle();
+    land(old);
+    await settle();
+    await releaseAll();
+    const after = snap(await launch());
+    expect(expected).toBe(before.totalPoints + 40 + ms.points);
+    expect(after.totalPoints).toBe(expected);
+    expect(after.intents).toBe(0);
+    expect(after.milestoneIntents).toBe(0);
+  });
+
+  it("R5: epoch change (player re-read) with outstanding writes, stale one lands last", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    app.player.setState({});
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    const firstBatch = heldSince(0, [old]);
+    await app.player.persist.rehydrate(); // memory replaced from disk (no reward)
+    await settle();
+    foreground(app); // re-applies from the intent in the new epoch
+    await settle();
+    const secondBatch = heldSince(firstBatch[firstBatch.length - 1] + 1);
+    for (const i of secondBatch) land(i);
+    for (const i of firstBatch) land(i);
+    await settle();
+    land(old);
+    await settle();
+    await releaseAll();
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+
+  it("R6: the intent-owning store (tasks) is re-read while effect acknowledgements are outstanding", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    claimToday(app);
+    await settle();
+    await app.tasks.persist.rehydrate(); // tasks memory back to disk: reward ready, no intent
+    await settle();
+    await releaseAll();
+    const a = await launch();
+    claimIfOffered(a); // still offered: must not pay twice
+    await settle();
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+
+  it("R7a: tasks out of order — the pre-claim tasks snapshot lands after the clear", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    app.tasks.setState({}); // T_old: reward ready, no intent
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    for (const i of heldSince(0, [old])) land(i);
+    await settle();
+    await releaseAll([old]); // the clear lands …
+    land(old); // … then the stale pre-claim tasks snapshot
+    await settle();
+    const a = await launch();
+    claimIfOffered(a);
+    await settle();
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+
+  it("R7b: tasks out of order — the reservation snapshot (with intent) lands after the clear", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const before = snap(app);
+    mockDisk.hold = true;
+    claimToday(app);
+    await settle();
+    const reservation = mockDisk.held.findIndex((h) => h.key === "mm-tasks");
+    for (const i of heldSince(0, [reservation])) land(i);
+    await settle();
+    await releaseAll([reservation]);
+    land(reservation);
+    await settle();
+    const after = snap(await launch());
+    expectGrantOnce(before, after);
+  });
+});
+
+describe("C1-R01 fix: cost and bounds", () => {
+  it("P1: writes per ordinary claim (all saves succeed)", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const n0 = mockDisk.log.length;
+    claimToday(app);
+    await settle();
+    const keys = mockDisk.log.slice(n0).map(([k]) => k);
+    const count = (k: string) => keys.filter((x) => x === k).length;
+    // 7 before the fix; +1 fresh player and +1 fresh pet snapshot, because
+    // each store's last effect write overlapped an earlier successful one.
+    expect(keys.length).toBe(9);
+    expect(count("mm-player")).toBe(3);
+    expect(count("mm-pet")).toBe(3);
+    expect(count("mm-store-owned")).toBe(0);
+    expect(count("mm-tasks")).toBe(3);
+    expect(snap(app).intents).toBe(0);
+  });
+
+  it("P1b: writes per claim with a gift", async () => {
+    const app = await freshInstall();
+    await earn(app, TASK, { ...REWARD, freeItemId: foodGift(app) });
+    const n0 = mockDisk.log.length;
+    claimToday(app);
+    await settle();
+    const keys = mockDisk.log.slice(n0).map(([k]) => k);
+    expect(keys.length).toBe(10); // 8 before the fix
+    expect(keys.filter((k) => k === "mm-store-owned")).toHaveLength(1);
+    expect(snap(app).intents).toBe(0);
+  });
+
+  it("P2: an automatic fresh write that keeps failing does not loop", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    mockDisk.hold = true;
+    app.player.setState({}); // overlapping older write
+    const old = mockDisk.held.length - 1;
+    claimToday(app);
+    await settle();
+    for (const i of heldSince(0, [old])) land(i);
+    await settle();
+    land(old); // poisons the reward's player writes
+    mockDisk.fail.add("mm-player"); // and from now on player cannot save
+    await releaseAll();
+    const w = writesTo("mm-player");
+    for (let i = 0; i < 5; i++) await settle();
+    expect(writesTo("mm-player")).toBe(w); // nothing on its own
+    expect(snap(app).intents).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      const before = writesTo("mm-player");
+      foreground(app);
+      await settle();
+      expect(writesTo("mm-player") - before).toBeLessThanOrEqual(1);
+    }
+    mockDisk.fail.clear();
+    foreground(app);
+    await settle();
+    expect(snap(app).intents).toBe(0);
+    expect(snap(await launch()).totalPoints).toBe(520);
+  });
+
+  it("P3: ledger bookkeeping does not grow (100 rapid overlapping writes)", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    claimToday(app);
+    for (let i = 0; i < 100; i++) app.player.setState({});
+    await settle();
+    expect(app.ledger.recordCount("mm-player")).toBe(0);
+    expect(app.ledger.openWaitCount()).toBe(0);
+    expect(snap(app).intents).toBe(0);
+  });
+
+  it("P4: skipped writes never trigger an automatic fresh write", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    const a = app.health.beginSaveRead("mm-player");
+    app.health.settleSaveRead("mm-player", a, "failed");
+    claimToday(app);
+    await settle();
+    const w = writesTo("mm-player");
+    for (let i = 0; i < 3; i++) await settle();
+    expect(writesTo("mm-player")).toBe(w);
+    expect(snap(app).intents).toBe(1);
+  });
+  it("P5: a plain failure gets no automatic re-save (retries only from recovery passes)", async () => {
+    const app = await freshInstall();
+    await earn(app);
+    mockDisk.fail.add("mm-player");
+    const n0 = writesTo("mm-player");
+    claimToday(app);
+    await settle();
+    const claimWrites = writesTo("mm-player") - n0;
+    mockDisk.fail.clear();
+    for (let i = 0; i < 3; i++) await settle();
+    // The claim's own player writes (points + activity) and nothing more.
+    expect(claimWrites).toBe(2);
+    expect(snap(app).intents).toBe(1);
+    foreground(app);
+    await settle();
+    expect(snap(app).intents).toBe(0);
   });
 });
