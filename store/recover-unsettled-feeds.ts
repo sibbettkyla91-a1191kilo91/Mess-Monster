@@ -73,9 +73,14 @@ function feedsToRecover(): UnsettledFeed[] {
     const intent = unsettledById.get(id);
     const storeReceipt = store.appliedFeeds?.[id];
     const petReceipt = pet.appliedFeeds?.[id];
-    if (storeReceipt?.consumed && petReceipt?.fed && !intent) continue;
-
     const itemId = intent?.itemId || storeReceipt?.itemId || petReceipt?.itemId;
+    // Settled: consumed with no intent, and either fed, or the item is
+    // unknown on every record (such a feed never grants stats, so
+    // re-processing it would only rewrite the same receipts every launch).
+    // Decided from the receipts alone, whatever the id's format.
+    if (storeReceipt?.consumed && !intent && (petReceipt?.fed || !itemId)) {
+      continue;
+    }
     const monsterId =
       intent?.monsterId || storeReceipt?.monsterId || petReceipt?.monsterId;
     if (!monsterId) continue;
