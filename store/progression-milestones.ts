@@ -114,6 +114,13 @@ export function settleMilestonesFor(monster: MonsterId): number[] {
       level: milestone.level,
     };
     if (!usePetStore.getState().reserveMilestone(intent)) continue;
+    // Milestones are never retired; a stub for this id is an anomaly. The
+    // reservation (intent + claimed barrier) stays, nothing is paid, and
+    // it is reported, as recovery does for a surviving intent.
+    if (hasRetiredGrantStub(intent.id)) {
+      reportRetentionAnomaly("milestone", intent.id);
+      continue;
+    }
     newlyClaimed.push(milestone.level);
     payOut(intent, milestone);
   }

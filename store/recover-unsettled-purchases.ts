@@ -74,6 +74,9 @@ function purchasesToRecover(): UnsettledPurchase[] {
   const player = usePlayerStore.getState();
   const byId = new Map<string, UnsettledPurchase>();
 
+  const byIntent = new Set(
+    (store.unsettledPurchases ?? []).map((purchase) => purchase.id),
+  );
   for (const purchase of store.unsettledPurchases ?? []) {
     // An intent naming a retired id (receipt retention) is an anomaly:
     // kept, never applied, reported.
@@ -87,6 +90,13 @@ function purchasesToRecover(): UnsettledPurchase[] {
   for (const [id, receipt] of Object.entries(player.appliedPurchases ?? {})) {
     // A retired player stub never generates a purchase (it has no charge).
     if (!receipt.charged || isRetiredStub(receipt)) continue;
+    // Nor does a charge whose id is retired on any other side: the id is
+    // settled. This also keeps an anomalous intent skipped above from
+    // being rebuilt here from its player receipt.
+    if (hasRetiredPurchaseStub(id)) {
+      if (byIntent.has(id)) reportRetentionAnomaly("purchase", id);
+      continue;
+    }
     // A retired store stub counts as granted.
     const granted =
       !!store.appliedPurchases[id]?.granted ||

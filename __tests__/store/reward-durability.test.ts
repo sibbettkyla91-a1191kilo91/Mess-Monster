@@ -2215,6 +2215,87 @@ describe("C4 anomaly guard: an intent alongside a retired stub is kept, never ap
   });
 });
 
+describe("C4 review: no path around the stub guards", () => {
+  it("a purchase intent skipped for a stub is not rebuilt from its player charge", async () => {
+    const app = await freshInstall();
+    const food = await firstFood(app);
+    const id = "p~999998~1765000000000";
+    const price = food.price;
+    editDisk("mm-store-owned", (s) => {
+      s.unsettledPurchases = [
+        { id, itemId: food.id, price, autoConsume: false, monsterId: "nilly" },
+      ];
+    });
+    editDisk("mm-player", (s) => {
+      s.appliedPurchases[id] = {
+        charged: true,
+        itemId: food.id,
+        price,
+        monsterId: "nilly",
+      };
+    });
+    editDisk("mm-pet", (s) => {
+      s.appliedPurchases[id] = STUB;
+    });
+    const baseline = snap(app);
+    const next = await launch();
+    next.purchases.recoverUnsettledPurchases();
+    await settle();
+    expect(snap(next).bag).toEqual(baseline.bag); // nothing granted
+    expect(next.store.getState().appliedPurchases[id]).toBeUndefined();
+    expect(
+      next.store.getState().unsettledPurchases.map((p: { id: string }) => p.id),
+    ).toEqual([id]);
+    expect(anomalyReports()).toHaveLength(1);
+  });
+
+  it("a player charge whose id is retired elsewhere never generates a purchase", async () => {
+    const app = await freshInstall();
+    const food = await firstFood(app);
+    const id = "p~999997~1765000000000";
+    editDisk("mm-player", (s) => {
+      s.appliedPurchases[id] = {
+        charged: true,
+        itemId: food.id,
+        price: food.price,
+        monsterId: "nilly",
+      };
+    });
+    editDisk("mm-pet", (s) => {
+      s.appliedPurchases[id] = STUB;
+    });
+    const baseline = snap(app);
+    const next = await launch();
+    expect(snap(next).bag).toEqual(baseline.bag);
+    expect(next.store.getState().appliedPurchases[id]).toBeUndefined();
+    expect(anomalyReports()).toEqual([]); // settled, not an anomaly
+  });
+
+  it("a newly reserved milestone whose id is retired is not paid; kept and reported", async () => {
+    const app = await freshInstall();
+    const before = snap(app);
+    const id = "nilly:milestone:3";
+    editDisk("mm-pet", (s) => {
+      s.byMonster.nilly.totalPointsEarned = 150; // level 3: pays 40
+      s.byMonster.nilly.claimedMilestones = [2];
+    });
+    editDisk("mm-player", (s) => {
+      s.appliedRewardGrants[id] = STUB;
+    });
+    const next = await launch();
+    foreground(next);
+    await settle();
+    expect(snap(next).totalPoints).toBe(before.totalPoints);
+    expect(next.player.getState().appliedRewardGrants[id]).toEqual(STUB);
+    expect(
+      (next.pet.getState().unsettledMilestones ?? []).map(
+        (m: { id: string }) => m.id,
+      ),
+    ).toEqual([id]);
+    expect(anomalyReports()).toHaveLength(1);
+  });
+});
+
 describe("C4: legacy adoption treats a retired stub as a trace", () => {
   it("a legacy source whose id is retired in tasks is adopted, never claimed under the retired id", async () => {
     const { app } = await legacyLaunch((d) => ({
