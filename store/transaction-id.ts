@@ -1,3 +1,5 @@
+import { reportError } from "@/utils/crash-reporting";
+
 import { saveReadStatus } from "./persist-health";
 import { usePetStore } from "./use-pet-store";
 import { usePlayerStore } from "./use-player-store";
@@ -32,6 +34,7 @@ const SAVES = [
 ] as const;
 
 let next: number | null = null;
+let exhaustionReported = false;
 
 /** The seq of a well-formed new-format id; null for anything else. */
 export function transactionSeq(id: string): number | null {
@@ -82,13 +85,30 @@ export function allocateTransactionId(
     for (const { store } of SAVES) max = maxSeqIn(store().getState(), max);
     next = max + 1;
   }
-  if (!Number.isSafeInteger(next)) return null;
+  if (!Number.isSafeInteger(next)) {
+    if (!exhaustionReported) {
+      exhaustionReported = true;
+      const error = new Error("transaction id sequence exhausted");
+      if (__DEV__) console.warn("[transaction-id]", error.message);
+      reportError(error, { next }, "transaction-id");
+    }
+    return null;
+  }
   const id = `${kind}~${next}~${Math.max(0, Math.floor(now))}`;
   next += 1;
   return id;
 }
 
+/**
+ * True once the sequence is past the largest safe integer: unlike saves not
+ * yet read, this does not pass, and every new transaction is refused.
+ */
+export function transactionIdsExhausted(): boolean {
+  return next !== null && !Number.isSafeInteger(next);
+}
+
 /** Test-only: forget the seed, as a new process would. */
 export function resetTransactionIdsForTests(): void {
   next = null;
+  exhaustionReported = false;
 }

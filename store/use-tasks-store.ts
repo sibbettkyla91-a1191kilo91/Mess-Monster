@@ -55,6 +55,13 @@ export interface TaskProgress {
      * claim, restart and recovery (C2).
      */
     earnId?: string;
+    /**
+     * Earned while no transaction id could be allocated (saves not all read
+     * yet, or the sequence exhausted). Not a legacy source: it never takes a
+     * legacy id. An id is allocated at claim or rollover; until one can be,
+     * the reward stays on the roll, unclaimable, and nothing is lost.
+     */
+    idPending?: true;
   };
 }
 
@@ -152,6 +159,15 @@ function lookupTask(
   );
 }
 
+function withEarnId(
+  info: NonNullable<TaskProgress["rewardInfo"]>,
+  earnId: string,
+): NonNullable<TaskProgress["rewardInfo"]> {
+  const { idPending: _pending, ...rest } = info;
+  void _pending;
+  return { ...rest, earnId };
+}
+
 /** The id a reward_ready entry of today's roll is claimed under. */
 function todayRewardId(
   s: Pick<TasksState, "dailyRollDate">,
@@ -206,6 +222,7 @@ export function adoptLegacySources(
     const p = s.taskProgress[taskId];
     if (p.state !== "reward_ready" || !p.rewardInfo) continue;
     if (typeof p.rewardInfo.earnId === "string") continue;
+    if (p.rewardInfo.idPending) continue; // a new earn, not legacy
     add(`${s.dailyRollDate}:${taskId}`, { kind: "today", taskId });
   }
   if (groups.size === 0) return null;
@@ -300,6 +317,7 @@ function pickRewardInfo(source: unknown): TaskProgress["rewardInfo"] {
     pointsMultiplier: finiteNumberOr(source.pointsMultiplier, 1),
     finalPoints,
     earnId: typeof source.earnId === "string" ? source.earnId : undefined,
+    idPending: source.idPending === true ? true : undefined,
   };
 }
 
@@ -445,15 +463,26 @@ export const useTasksStore = create<TasksState>()(
           }
           if (progress.state !== "reward_ready" || !progress.rewardInfo)
             continue;
+          let id = todayRewardId(s, taskId, progress);
+          if (progress.rewardInfo.idPending) {
+            const fresh = allocateTransactionId("g");
+            if (!fresh) {
+              // Still no id: keep the earned reward on the roll, as is.
+              carriedProgress[taskId] = progress;
+              carriedTasks.push(task);
+              continue;
+            }
+            id = fresh;
+          }
           carried.push({
-            id: todayRewardId(s, taskId, progress),
+            id,
             taskId,
             label: task.label,
             category: task.category,
             pointValue: task.pointValue,
             earnedDate: s.dailyRollDate,
             hasPhoto: progress.hasPhoto,
-            rewardInfo: progress.rewardInfo,
+            rewardInfo: withEarnId(progress.rewardInfo, id),
           });
         }
 
@@ -491,14 +520,14 @@ export const useTasksStore = create<TasksState>()(
               (prev?.state === "reward_ready"
                 ? prev.rewardInfo?.earnId
                 : undefined) ?? allocateTransactionId("g");
-            // No id yet (saves not all read): the entry stays legacy and is
-            // adopted before it can be claimed or carried.
-            if (earnId) {
-              next = {
-                ...progress,
-                rewardInfo: { ...progress.rewardInfo, earnId },
-              };
-            }
+            // No id (saves not all read, or the sequence exhausted): never
+            // a legacy id. Mark it; claim or rollover allocates later.
+            next = {
+              ...progress,
+              rewardInfo: earnId
+                ? withEarnId(progress.rewardInfo, earnId)
+                : { ...progress.rewardInfo, idPending: true },
+            };
           }
           return { taskProgress: { ...s.taskProgress, [taskId]: next } };
         }),
@@ -508,7 +537,20 @@ export const useTasksStore = create<TasksState>()(
           get().adoptLegacyRewardSources();
         }
         const s = get();
-        const progress = s.taskProgress[taskId];
+        let progress = s.taskProgress[taskId];
+        if (
+          progress?.state === "reward_ready" &&
+          progress.rewardInfo?.idPending
+        ) {
+          // Earned without an id: allocate one now, or refuse the claim
+          // (the reward stays ready; nothing is lost).
+          const id = allocateTransactionId("g");
+          if (!id) return null;
+          progress = {
+            ...progress,
+            rewardInfo: withEarnId(progress.rewardInfo, id),
+          };
+        }
         if (progress?.state !== "reward_ready" || !progress.rewardInfo) {
           return null;
         }

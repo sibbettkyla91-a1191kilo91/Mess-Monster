@@ -1731,7 +1731,7 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
     expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
   });
 
-  it("AD-9: malformed seqs are ignored; an exhausted sequence refuses new ids, and gameplay falls back safely", async () => {
+  it("AD-9: malformed seqs are ignored for seeding", async () => {
     {
       const { app } = await legacyLaunch(() => ({}), {
         "mm-player": (s) => ({
@@ -1747,23 +1747,120 @@ describe("C2 AD-1..9: legacy adoption durability", () => {
       await earn(app);
       expect(seqOf(earnIdOf(app))).toBe(8);
     }
-    {
-      const { app, today, before } = await legacyLaunch(() => ({}), {
-        "mm-player": (s) => ({
-          ...s,
-          appliedRewardGrants: { [`g~${MAX_SAFE}~1`]: { points: true } },
-        }),
-      });
-      await earn(app);
-      expect(earnIdOf(app)).toBeUndefined(); // no id: stays legacy
-      expect(app.feeds.executeFeed("anything", "nilly")).toBe(false);
-      claimToday(app); // adopted under its legacy id, then paid
-      await settle();
-      expect(
-        app.tasks.getState().appliedRewardGrants[`${today}:${TASK}`]?.history,
-      ).toBe(true);
-      expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
-    }
+  });
+
+  it("AD-9: on exhaustion new earns never take a legacy id; claims, purchases and feeds are refused; progress is kept", async () => {
+    const first = await freshInstall();
+    const food = first.items.STORE_ITEMS.find(
+      (i: { monster: string; unlock?: unknown }) =>
+        i.monster === "nilly" &&
+        !i.unlock &&
+        first.items.getItemType(i) === "food",
+    );
+    expect(first.purchases.executePaidShopPurchase(food)).toBe(true);
+    await settle();
+    const today = first.tasks.getState().dailyRollDate as string;
+    const legacyX = `${today}:${TASK}`;
+    // A surviving pre-C2 receipt under the id a legacy fallback would use,
+    // and a seq at the very end of the range.
+    const p = diskState("mm-player");
+    mockDisk.data.set(
+      "mm-player",
+      JSON.stringify({
+        ...JSON.parse(mockDisk.data.get("mm-player")!),
+        state: {
+          ...p,
+          appliedRewardGrants: {
+            [legacyX]: { points: true },
+            [`g~${MAX_SAFE}~1`]: { points: true },
+          },
+        },
+      }),
+    );
+    const app = await launch();
+    const before = snap(app);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const ids = require("@/store/transaction-id");
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const crash = require("@/utils/crash-reporting");
+    const reported = jest.spyOn(crash, "reportError");
+
+    await earn(app);
+    const info = app.tasks.getState().taskProgress[TASK].rewardInfo;
+    expect(info.earnId).toBeUndefined();
+    expect(info.idPending).toBe(true);
+    expect(ids.transactionIdsExhausted()).toBe(true);
+    expect(reported).toHaveBeenCalledTimes(1);
+
+    expect(claimToday(app)).toBe(false);
+    expect(app.purchases.executePaidShopPurchase(food)).toBe(false);
+    expect(app.feeds.executeFeed(food.id, "nilly")).toBe(false);
+    await settle();
+    expect(snap(app)).toEqual(before);
+    expect(app.tasks.getState().taskProgress[TASK].state).toBe("reward_ready");
+    expect(app.tasks.getState().appliedRewardGrants[legacyX]).toBeUndefined();
+
+    // Kept across a restart and a rollover, still never under the legacy id.
+    reported.mockRestore();
+    const again = await launch();
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const crashAgain = require("@/utils/crash-reporting");
+    const reportedAgain = jest.spyOn(crashAgain, "reportError");
+    expect(again.tasks.getState().taskProgress[TASK].rewardInfo.idPending).toBe(
+      true,
+    );
+    again.tasks.setState({ dailyRollDate: "2000-01-01" });
+    again.tasks.getState().refreshDailyRoll();
+    await settle();
+    expect(again.tasks.getState().pendingRewards).toEqual([]);
+    expect(again.tasks.getState().taskProgress[TASK].state).toBe(
+      "reward_ready",
+    );
+    expect(
+      again.tasks.getState().dailyRoll.map((t: { id: string }) => t.id),
+    ).toContain(TASK);
+    expect(claimToday(again)).toBe(false);
+    expect(reportedAgain).toHaveBeenCalledTimes(1); // once per process
+    reportedAgain.mockRestore();
+    expect(snap(await launch())).toEqual(before);
+  });
+
+  it("an earn while a save is not read yet gets a fresh id at claim, not a legacy one", async () => {
+    const app = await freshInstall();
+    const before = snap(app);
+    const read = jest
+      .spyOn(app.health, "saveReadStatus")
+      .mockImplementation((name: unknown) =>
+        name === "mm-pet" ? "reading" : "ready",
+      );
+    await earn(app);
+    expect(app.tasks.getState().taskProgress[TASK].rewardInfo.idPending).toBe(
+      true,
+    );
+    expect(claimToday(app)).toBe(false); // still not read: refused, kept
+    read.mockRestore();
+    expect(claimToday(app)).toBe(true);
+    await settle();
+    const grantIds = Object.keys(app.tasks.getState().appliedRewardGrants);
+    expect(grantIds).toHaveLength(1);
+    expect(seqOf(grantIds[0])).toBeGreaterThan(0);
+    expect(snap(await launch()).totalPoints).toBe(before.totalPoints + 20);
+  });
+
+  it("a reward earned without an id is carried at rollover under a fresh id once one can be allocated", async () => {
+    const app = await freshInstall();
+    const read = jest
+      .spyOn(app.health, "saveReadStatus")
+      .mockImplementation((name: unknown) =>
+        name === "mm-pet" ? "reading" : "ready",
+      );
+    await earn(app);
+    read.mockRestore();
+    await carryToPending(app);
+    const [carried] = app.tasks.getState().pendingRewards;
+    expect(seqOf(carried.id)).toBeGreaterThan(0);
+    expect(carried.rewardInfo.idPending).toBeUndefined();
+    expect(carried.rewardInfo.earnId).toBe(carried.id);
   });
 
   it("adoption runs before the day rollover moves legacy sources", async () => {
